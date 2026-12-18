@@ -1,0 +1,24 @@
+# Example deployment: two gateway replicas, Redis and the demo services.
+#   kind create cluster && kind load docker-image go-api-gateway:demo
+#   kubectl apply -k deploy/k8s
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+namespace: gateway-demo
+labels:
+  - pairs: { app.kubernetes.io/part-of: go-api-gateway }
+resources:
+  - namespace.yaml
+  - gateway.yaml
+  - redis.yaml
+  - demo-services.yaml
+configMapGenerator:
+  # The hash suffix makes a config change roll the pods; SIGHUP reload is for VMs.
+  - name: gateway-config
+    files: [gateway.yaml=config/gateway.yaml]
+secretGenerator:
+  - name: gateway-admin
+    literals: [token=change-me-before-use]
+images:
+  - name: go-api-gateway
+    newName: go-api-gateway
+    newTag: demo
