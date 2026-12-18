@@ -301,13 +301,16 @@ routes: [{name: all, path_prefix: /, upstream: svc}]
 	served := make(chan error, 1)
 	go func() { served <- srv.Serve(ctx, pubLn, admLn) }()
 
+	// Without keep-alives the client never parks a dialled-but-unused connection on
+	// the server, which Shutdown would wait up to 5s for.
+	client := &http.Client{Transport: &http.Transport{DisableKeepAlives: true}}
 	adminURL := "http://" + admLn.Addr().String()
-	waitStatus(t, adminURL+"/healthz", 200)
-	waitStatus(t, adminURL+"/readyz", 200)
+	waitStatus(t, client, adminURL+"/healthz", 200)
+	waitStatus(t, client, adminURL+"/readyz", 200)
 
 	result := make(chan string, 1)
 	go func() {
-		resp, err := http.Get("http://" + pubLn.Addr().String() + "/")
+		resp, err := client.Get("http://" + pubLn.Addr().String() + "/")
 		if err != nil {
 			result <- "error: " + err.Error()
 			return
@@ -342,11 +345,11 @@ func TestServerRunListenError(t *testing.T) {
 	}
 }
 
-func waitStatus(t *testing.T, url string, want int) {
+func waitStatus(t *testing.T, client *http.Client, url string, want int) {
 	t.Helper()
 	deadline := time.Now().Add(2 * time.Second)
 	for {
-		resp, err := http.Get(url)
+		resp, err := client.Get(url)
 		if err == nil {
 			_ = resp.Body.Close()
 			if resp.StatusCode == want {
