@@ -29,6 +29,8 @@ type Info struct {
 	AuthMethod string
 	// RateLimited is set when the request was rejected by a rate limit policy.
 	RateLimited bool
+	// CircuitOpen is set when the upstream's circuit breaker rejected the request.
+	CircuitOpen bool
 }
 
 type infoKey struct{}
@@ -119,6 +121,7 @@ func AccessLog(logger *slog.Logger) Middleware {
 				slog.Int("attempts", info.Attempts),
 				slog.String("subject", info.Subject),
 				slog.Bool("rate_limited", info.RateLimited),
+				slog.Bool("circuit_open", info.CircuitOpen),
 			)
 		})
 	}

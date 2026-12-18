@@ -120,11 +120,40 @@ type Server struct {
 
 // Upstream is a named pool of backend targets.
 type Upstream struct {
-	Name        string       `yaml:"name"`
-	Balancer    string       `yaml:"balancer"`
-	Targets     []Target     `yaml:"targets"`
-	HealthCheck *HealthCheck `yaml:"health_check"`
-	Passive     Passive      `yaml:"passive"`
+	Name           string          `yaml:"name"`
+	Balancer       string          `yaml:"balancer"`
+	Targets        []Target        `yaml:"targets"`
+	HealthCheck    *HealthCheck    `yaml:"health_check"`
+	Passive        Passive         `yaml:"passive"`
+	CircuitBreaker *CircuitBreaker `yaml:"circuit_breaker"`
+	RetryBudget    RetryBudget     `yaml:"retry_budget"`
+}
+
+// CircuitBreaker stops traffic to an upstream whose recent calls mostly fail.
+type CircuitBreaker struct {
+	Window           Duration `yaml:"window"`
+	Buckets          int      `yaml:"buckets"`
+	MinRequests      int      `yaml:"min_requests"`
+	FailureRatio     float64  `yaml:"failure_ratio"`
+	SlowCallDuration Duration `yaml:"slow_call_duration"`
+	OpenTimeout      Duration `yaml:"open_timeout"`
+	HalfOpenProbes   int      `yaml:"half_open_probes"`
+}
+
+// RetryBudget caps retries to an upstream at Ratio of recent requests, with a floor
+// of MinPerSecond.
+type RetryBudget struct {
+	Ratio        float64 `yaml:"ratio"`
+	MinPerSecond int     `yaml:"min_per_second"`
+}
+
+// Retries configures retrying idempotent requests on another target.
+type Retries struct {
+	// Attempts is the number of retries after the first try.
+	Attempts      int      `yaml:"attempts"`
+	Backoff       Duration `yaml:"backoff"`
+	MaxBackoff    Duration `yaml:"max_backoff"`
+	PerTryTimeout Duration `yaml:"per_try_timeout"`
 }
 
 // Target is one backend instance of an upstream.
@@ -164,6 +193,7 @@ type Route struct {
 	MaxBodyBytes  int64    `yaml:"max_body_bytes"`
 	Auth          string   `yaml:"auth"`
 	RateLimit     string   `yaml:"rate_limit"`
+	Retries       *Retries `yaml:"retries"`
 }
 
 // Duration is a time.Duration that unmarshals from strings such as "1.5s".
@@ -263,6 +293,28 @@ func (c *Config) applyDefaults() {
 		if u.Passive.MaxFailures > 0 {
 			setDur(&u.Passive.EjectionTime, 30*time.Second)
 		}
+		if cb := u.CircuitBreaker; cb != nil {
+			setDur(&cb.Window, 10*time.Second)
+			if cb.Buckets == 0 {
+				cb.Buckets = 10
+			}
+			if cb.MinRequests == 0 {
+				cb.MinRequests = 20
+			}
+			if cb.FailureRatio == 0 {
+				cb.FailureRatio = 0.5
+			}
+			setDur(&cb.OpenTimeout, 15*time.Second)
+			if cb.HalfOpenProbes == 0 {
+				cb.HalfOpenProbes = 3
+			}
+		}
+		if u.RetryBudget.Ratio == 0 {
+			u.RetryBudget.Ratio = 0.2
+		}
+		if u.RetryBudget.MinPerSecond == 0 {
+			u.RetryBudget.MinPerSecond = 3
+		}
 	}
 	if j := c.Auth.JWT; j != nil {
 		if len(j.Algorithms) == 0 {
@@ -293,6 +345,10 @@ func (c *Config) applyDefaults() {
 		r := &c.Routes[i]
 		if r.Auth == "" {
 			r.Auth = AuthNone
+		}
+		if rt := r.Retries; rt != nil {
+			setDur(&rt.Backoff, 25*time.Millisecond)
+			setDur(&rt.MaxBackoff, 250*time.Millisecond)
 		}
 		setDur(&r.Timeout, 30*time.Second)
 		if r.MaxBodyBytes == 0 {
@@ -388,6 +444,25 @@ func (c *Config) Validate() error {
 		}
 		if u.Passive.MaxFailures < 0 {
 			add("%s: passive.max_failures must not be negative", where)
+		}
+		if cb := u.CircuitBreaker; cb != nil {
+			if cb.Buckets < 1 || cb.Buckets > 100 {
+				add("%s: circuit_breaker.buckets must be between 1 and 100", where)
+			} else if cb.Window.Std()/time.Duration(cb.Buckets) < 10*time.Millisecond {
+				add("%s: circuit_breaker.window must give each bucket at least 10ms", where)
+			}
+			if cb.MinRequests < 1 {
+				add("%s: circuit_breaker.min_requests must be at least 1", where)
+			}
+			if cb.FailureRatio <= 0 || cb.FailureRatio > 1 {
+				add("%s: circuit_breaker.failure_ratio must be in (0, 1]", where)
+			}
+			if cb.HalfOpenProbes < 1 {
+				add("%s: circuit_breaker.half_open_probes must be at least 1", where)
+			}
+		}
+		if u.RetryBudget.Ratio < 0 || u.RetryBudget.Ratio > 1 || u.RetryBudget.MinPerSecond < 0 {
+			add("%s: retry_budget.ratio must be in [0, 1] and min_per_second not negative", where)
 		}
 	}
 
@@ -514,6 +589,17 @@ func (c *Config) Validate() error {
 			}
 		default:
 			add("%s: auth must be none, jwt, api_key or any", where)
+		}
+		if rt := r.Retries; rt != nil {
+			if rt.Attempts < 1 || rt.Attempts > 5 {
+				add("%s: retries.attempts must be between 1 and 5", where)
+			}
+			if rt.MaxBackoff < rt.Backoff {
+				add("%s: retries.max_backoff must not be below backoff", where)
+			}
+			if rt.PerTryTimeout > 0 && rt.PerTryTimeout > r.Timeout {
+				add("%s: retries.per_try_timeout must not exceed the route timeout", where)
+			}
 		}
 		if r.RateLimit != "" && !policies[r.RateLimit] {
 			add("%s: unknown rate limit policy %q", where, r.RateLimit)

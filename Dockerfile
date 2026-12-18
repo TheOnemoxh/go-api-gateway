@@ -10,11 +10,13 @@ RUN --mount=type=cache,target=/go/pkg/mod go mod download
 COPY . .
 RUN --mount=type=cache,target=/go/pkg/mod --mount=type=cache,target=/root/.cache/go-build \
     CGO_ENABLED=0 GOOS=$TARGETOS GOARCH=$TARGETARCH \
-    go build -trimpath -ldflags="-s -w -X main.version=${VERSION}" -o /out/gateway ./cmd/gateway
+    go build -trimpath -ldflags="-s -w -X main.version=${VERSION}" -o /out/ ./cmd/gateway ./cmd/mockupstream
 
 # Runtime: static binary on distroless, no shell, non-root user.
 FROM gcr.io/distroless/static-debian12:nonroot
 COPY --from=build /out/gateway /gateway
+# The demo's fake services run from the same image: --entrypoint /mockupstream
+COPY --from=build /out/mockupstream /mockupstream
 COPY configs/gateway.yaml /etc/gateway/gateway.yaml
 USER nonroot:nonroot
 EXPOSE 8080 9090

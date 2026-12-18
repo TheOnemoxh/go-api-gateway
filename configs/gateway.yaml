@@ -59,12 +59,24 @@ upstreams:
     passive:
       max_failures: 5
       ejection_time: 30s
+    circuit_breaker:
+      window: 10s
+      buckets: 10
+      min_requests: 20
+      failure_ratio: 0.5
+      slow_call_duration: 2s
+      open_timeout: 15s
+      half_open_probes: 3
+    retry_budget:
+      ratio: 0.2          # retries may add at most 20% load
+      min_per_second: 3
 
   - name: users
     balancer: least_conn
     targets:
       - url: http://users-1:8081
       - url: http://users-2:8081
+    circuit_breaker: {min_requests: 10, open_timeout: 10s}
     health_check:
       path: /healthz
       interval: 5s
@@ -87,6 +99,11 @@ routes:
     rate_limit: standard
     upstream: orders
     timeout: 5s
+    retries:
+      attempts: 2         # only GET/HEAD/OPTIONS/DELETE/PUT without a body
+      backoff: 25ms
+      max_backoff: 250ms
+      per_try_timeout: 2s
     max_body_bytes: 1048576
 
   - name: users-api
