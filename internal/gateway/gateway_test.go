@@ -9,10 +9,12 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/TheOnemoxh/go-api-gateway/internal/auth"
 	"github.com/TheOnemoxh/go-api-gateway/internal/config"
 )
 
@@ -64,7 +66,11 @@ func buildGateway(t *testing.T, yaml string) http.Handler {
 	if err != nil {
 		t.Fatalf("config: %v", err)
 	}
-	return New(cfg, slog.New(slog.NewTextHandler(io.Discard, nil)), Options{}).Handler()
+	g, err := New(cfg, slog.New(slog.NewTextHandler(io.Discard, nil)), Options{})
+	if err != nil {
+		t.Fatalf("gateway: %v", err)
+	}
+	return g.Handler()
 }
 
 func do(t *testing.T, h http.Handler, req *http.Request) (*httptest.ResponseRecorder, echoed) {
@@ -261,7 +267,10 @@ routes: [{name: all, path_prefix: /, upstream: svc}]
 	if err != nil {
 		t.Fatal(err)
 	}
-	g := New(cfg, slog.New(slog.NewTextHandler(io.Discard, nil)), Options{})
+	g, err := New(cfg, slog.New(slog.NewTextHandler(io.Discard, nil)), Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
 	g.Pools()["svc"].Targets()[0].SetActiveHealthy(false)
 	rec := httptest.NewRecorder()
 	g.Handler().ServeHTTP(rec, httptest.NewRequest("GET", "/", nil))
@@ -293,7 +302,11 @@ routes: [{name: all, path_prefix: /, upstream: svc}]
 		t.Fatal(err)
 	}
 	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
-	srv := NewServer(New(cfg, logger, Options{}), cfg.Server, logger)
+	g, err := New(cfg, logger, Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv := NewServer(g, cfg.Server, logger)
 	pubLn, _ := net.Listen("tcp", "127.0.0.1:0")
 	admLn, _ := net.Listen("tcp", "127.0.0.1:0")
 
@@ -339,7 +352,7 @@ func TestServerRunListenError(t *testing.T) {
 	defer ln.Close()
 	cfg := config.Server{Listen: ln.Addr().String(), AdminListen: "127.0.0.1:0"}
 	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
-	srv := NewServer(&Gateway{handler: http.NotFoundHandler()}, cfg, logger)
+	srv := NewServer(&Gateway{handler: http.NotFoundHandler(), logger: logger}, cfg, logger)
 	if err := srv.Run(context.Background()); err == nil {
 		t.Fatal("Run on a used port succeeded")
 	}
@@ -360,5 +373,139 @@ func waitStatus(t *testing.T, client *http.Client, url string, want int) {
 			t.Fatalf("%s never returned %d", url, want)
 		}
 		time.Sleep(10 * time.Millisecond)
+	}
+}
+
+func TestAuthRateLimitAndIdentityHeaders(t *testing.T) {
+	up := echoServer(t, "svc")
+	gw := buildGateway(t, fmt.Sprintf(`
+auth:
+  api_keys:
+    - {id: acme, sha256: %s}
+rate_limit:
+  policies:
+    - {name: tight, requests: 2, period: 1m, key: subject}
+upstreams: [{name: svc, targets: [{url: %q}]}]
+routes:
+  - {name: private, path_prefix: /private, auth: api_key, rate_limit: tight, upstream: svc}
+  - {name: public, path_prefix: /public, rate_limit: tight, upstream: svc}
+`, auth.HashKey("acme-key"), up.URL))
+
+	req := httptest.NewRequest(http.MethodGet, "/private/x", nil)
+	if rec, _ := do(t, gw, req); rec.Code != http.StatusUnauthorized {
+		t.Fatalf("no key: %d", rec.Code)
+	}
+
+	authed := func() *http.Request {
+		r := httptest.NewRequest(http.MethodGet, "/private/x", nil)
+		r.Header.Set("X-API-Key", "acme-key")
+		r.Header.Set("X-Auth-Subject", "admin") // spoof attempt
+		return r
+	}
+	rec, e := do(t, gw, authed())
+	if rec.Code != 200 {
+		t.Fatalf("with key: %d %s", rec.Code, rec.Body)
+	}
+	if got := e.Header.Get("X-Auth-Subject"); got != "acme" {
+		t.Errorf("upstream subject = %q, want acme (spoofed value must be replaced)", got)
+	}
+	if e.Header.Get("X-Auth-Method") != "api_key" || e.Header.Get("X-API-Key") != "" {
+		t.Errorf("upstream headers leak or miss auth data: %v", e.Header)
+	}
+	if rec.Header().Get("RateLimit") == "" {
+		t.Error("RateLimit header missing")
+	}
+	_, _ = do(t, gw, authed())
+	if rec, _ := do(t, gw, authed()); rec.Code != http.StatusTooManyRequests || rec.Header().Get("Retry-After") == "" {
+		t.Fatalf("third call: %d", rec.Code)
+	}
+
+	// Anonymous callers are limited by IP and cannot inject an identity.
+	anon := httptest.NewRequest(http.MethodGet, "/public", nil)
+	anon.Header.Set("X-Auth-Subject", "admin")
+	_, e = do(t, gw, anon)
+	if e.Header.Get("X-Auth-Subject") != "" {
+		t.Errorf("anonymous request forwarded a client-supplied subject: %q", e.Header.Get("X-Auth-Subject"))
+	}
+}
+
+func TestRedisConfigErrorsAndSharedLimiter(t *testing.T) {
+	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
+	cfg, err := config.Parse(strings.NewReader(`
+rate_limit:
+  redis: {addr: "127.0.0.1:1", password_env: GW_TEST_UNSET_PASSWORD}
+  policies: [{name: p, requests: 1, period: 1s}]
+upstreams: [{name: a, targets: [{url: "http://a"}]}]
+routes: [{name: r, path_prefix: /, rate_limit: p, upstream: a}]`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := New(cfg, logger, Options{}); err == nil || !strings.Contains(err.Error(), "GW_TEST_UNSET_PASSWORD") {
+		t.Fatalf("missing password env not reported: %v", err)
+	}
+
+	addr := os.Getenv("REDIS_ADDR")
+	if addr == "" {
+		t.Skip("REDIS_ADDR not set")
+	}
+	up := echoServer(t, "svc")
+	run := time.Now().UnixNano()
+	yaml := fmt.Sprintf(`
+rate_limit:
+  redis: {addr: %q, timeout: 1s}
+  policies: [{name: shared-%d, requests: 3, period: 1h, key: ip}]
+upstreams: [{name: svc, targets: [{url: %q}]}]
+routes: [{name: r, path_prefix: /, rate_limit: shared-%d, upstream: svc}]`, addr, run, up.URL, run)
+	// The policy name is unique per run so the test never sees state from a previous run.
+	cfg, err = config.Parse(strings.NewReader(yaml))
+	if err != nil {
+		t.Fatal(err)
+	}
+	a, err := New(cfg, logger, Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer a.Close()
+	b, err := New(cfg, logger, Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer b.Close()
+	codes := []int{}
+	for i := range 6 {
+		g := a
+		if i%2 == 1 {
+			g = b
+		}
+		rec := httptest.NewRecorder()
+		g.Handler().ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/", nil))
+		codes = append(codes, rec.Code)
+	}
+	if fmt.Sprint(codes) != "[200 200 200 429 429 429]" {
+		t.Fatalf("two gateways sharing Redis returned %v", codes)
+	}
+}
+
+func TestStartLoadsJWKSFile(t *testing.T) {
+	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
+	cfg, err := config.Parse(strings.NewReader(`
+auth: {jwt: {jwks_file: /nonexistent/jwks.json}}
+upstreams: [{name: a, targets: [{url: "http://a"}]}]
+routes: [{name: r, path_prefix: /, auth: jwt, upstream: a}]`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	g, err := New(cfg, logger, Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	g.Start(context.Background()) // a missing file is logged, not fatal
+	rec := httptest.NewRecorder()
+	g.Handler().ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/", nil))
+	if rec.Code != http.StatusUnauthorized {
+		t.Fatalf("status = %d, want 401", rec.Code)
+	}
+	if err := g.Close(); err != nil {
+		t.Fatal(err)
 	}
 }

@@ -1,18 +1,28 @@
-// Package gateway assembles routing, balancing, health checking and proxying from a config.
+// Package gateway assembles routing, balancing, health checking, authentication,
+// rate limiting and proxying from a config.
 package gateway
 
 import (
 	"context"
+	"crypto/tls"
+	"errors"
+	"fmt"
 	"log/slog"
 	"net/http"
+	"os"
 	"sync"
+	"time"
 
+	"github.com/redis/go-redis/v9"
+
+	"github.com/TheOnemoxh/go-api-gateway/internal/auth"
 	"github.com/TheOnemoxh/go-api-gateway/internal/balancer"
 	"github.com/TheOnemoxh/go-api-gateway/internal/clientip"
 	"github.com/TheOnemoxh/go-api-gateway/internal/config"
 	"github.com/TheOnemoxh/go-api-gateway/internal/health"
 	"github.com/TheOnemoxh/go-api-gateway/internal/middleware"
 	"github.com/TheOnemoxh/go-api-gateway/internal/proxy"
+	"github.com/TheOnemoxh/go-api-gateway/internal/ratelimit"
 	"github.com/TheOnemoxh/go-api-gateway/internal/router"
 )
 
@@ -24,16 +34,21 @@ type Gateway struct {
 	router   *router.Router
 	handler  http.Handler
 	checkers []*health.Checker
+	keySet   *auth.KeySet
+	local    *ratelimit.LocalLimiter
+	redis    *redis.Client
 }
 
 // Options are optional dependencies, mainly for tests.
 type Options struct {
 	Transport http.RoundTripper
 	Clock     balancer.Clock
+	// Redis overrides the client built from rate_limit.redis.
+	Redis *redis.Client
 }
 
 // New builds a gateway from a validated config.
-func New(cfg *config.Config, logger *slog.Logger, opts Options) *Gateway {
+func New(cfg *config.Config, logger *slog.Logger, opts Options) (*Gateway, error) {
 	g := &Gateway{cfg: cfg, logger: logger, pools: make(map[string]*balancer.Pool, len(cfg.Upstreams))}
 	for _, u := range cfg.Upstreams {
 		pool := balancer.NewPool(u, opts.Clock)
@@ -43,6 +58,13 @@ func New(cfg *config.Config, logger *slog.Logger, opts Options) *Gateway {
 		}
 	}
 	g.router = router.New(cfg.Routes)
+
+	authn := g.buildAuth()
+	guard, policies, err := g.buildRateLimit(opts.Redis)
+	if err != nil {
+		return nil, err
+	}
+
 	resolver := clientip.New(cfg.Server.TrustedPrefixes)
 	p := proxy.New(proxy.Options{
 		Router:    g.router,
@@ -50,13 +72,83 @@ func New(cfg *config.Config, logger *slog.Logger, opts Options) *Gateway {
 		Resolver:  resolver,
 		Logger:    logger,
 		Transport: opts.Transport,
+		RouteMiddleware: func(r *router.Route) []middleware.Middleware {
+			mws := []middleware.Middleware{authn.Middleware(r.Auth)}
+			if r.RateLimit != "" {
+				mws = append(mws, guard.Middleware(r.Name, policies[r.RateLimit]))
+			}
+			return mws
+		},
 	})
 	g.handler = middleware.Chain(p,
 		middleware.RequestInfo(resolver.ClientIP),
 		middleware.AccessLog(logger),
 		middleware.Recover(logger),
 	)
-	return g
+	return g, nil
+}
+
+func (g *Gateway) buildAuth() *auth.Authenticator {
+	var jv *auth.JWTVerifier
+	if j := g.cfg.Auth.JWT; j != nil {
+		if j.JWKSURL != "" {
+			g.keySet = auth.NewRemoteKeySet(j.JWKSURL, nil, g.logger)
+		} else {
+			g.keySet = auth.NewFileKeySet(j.JWKSFile, g.logger)
+		}
+		jv = auth.NewJWTVerifier(*j, g.keySet)
+	}
+	var keys *auth.APIKeys
+	if len(g.cfg.Auth.APIKeys) > 0 {
+		keys = auth.NewAPIKeys(g.cfg.Auth.APIKeys)
+	}
+	return auth.NewAuthenticator(jv, keys)
+}
+
+func (g *Gateway) buildRateLimit(override *redis.Client) (*ratelimit.Guard, map[string]ratelimit.Policy, error) {
+	policies := make(map[string]ratelimit.Policy, len(g.cfg.RateLimit.Policies))
+	for _, pc := range g.cfg.RateLimit.Policies {
+		policies[pc.Name] = ratelimit.NewPolicy(pc)
+	}
+	g.local = ratelimit.NewLocalLimiter(nil)
+	var shared ratelimit.Limiter
+	rc := g.cfg.RateLimit.Redis
+	switch {
+	case override != nil:
+		g.redis = override
+	case rc != nil:
+		opts := &redis.Options{
+			Addr:         rc.Addr,
+			Username:     rc.Username,
+			DB:           rc.DB,
+			DialTimeout:  time.Second,
+			ReadTimeout:  rc.Timeout.Std(),
+			WriteTimeout: rc.Timeout.Std(),
+			PoolSize:     64,
+			MaxRetries:   -1, // the guard falls back instead of retrying on the hot path
+		}
+		if rc.PasswordEnv != "" {
+			pw, ok := os.LookupEnv(rc.PasswordEnv)
+			if !ok {
+				return nil, nil, fmt.Errorf("rate_limit.redis: environment variable %s is not set", rc.PasswordEnv)
+			}
+			opts.Password = pw
+		}
+		if rc.TLS {
+			opts.TLSConfig = &tls.Config{MinVersion: tls.VersionTLS12}
+		}
+		g.redis = redis.NewClient(opts)
+	case len(policies) > 0:
+		g.logger.Warn("rate_limit.redis is not configured: limits are per instance")
+	}
+	if g.redis != nil {
+		timeout := 50 * time.Millisecond
+		if rc != nil {
+			timeout = rc.Timeout.Std()
+		}
+		shared = ratelimit.NewRedisLimiter(g.redis, timeout)
+	}
+	return ratelimit.NewGuard(shared, g.local, g.logger, nil), policies, nil
 }
 
 // Handler returns the public HTTP handler.
@@ -68,11 +160,40 @@ func (g *Gateway) Pools() map[string]*balancer.Pool { return g.pools }
 // Router returns the compiled router.
 func (g *Gateway) Router() *router.Router { return g.router }
 
-// RunHealthChecks probes upstreams until ctx is cancelled.
-func (g *Gateway) RunHealthChecks(ctx context.Context) {
+// Start does the work that needs the network before serving: the first JWKS fetch.
+// A failure is logged, not fatal: JWT routes answer 401 until a refresh succeeds.
+func (g *Gateway) Start(ctx context.Context) {
+	if g.keySet == nil {
+		return
+	}
+	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
+	if err := g.keySet.Refresh(ctx); err != nil {
+		g.logger.Warn("initial jwks load failed", slog.Any("error", err))
+	}
+}
+
+// RunBackground runs health checks, JWKS refreshes and limiter cleanup until ctx is cancelled.
+func (g *Gateway) RunBackground(ctx context.Context) {
 	var wg sync.WaitGroup
 	for _, c := range g.checkers {
 		wg.Go(func() { c.Run(ctx) })
 	}
+	if g.keySet != nil {
+		wg.Go(func() { g.keySet.Run(ctx, g.cfg.Auth.JWT.RefreshInterval.Std()) })
+	}
+	if g.local != nil {
+		wg.Go(func() { g.local.RunSweeper(ctx, time.Minute) })
+	}
 	wg.Wait()
+}
+
+// Close releases connections held by the gateway.
+func (g *Gateway) Close() error {
+	if g.redis != nil {
+		if err := g.redis.Close(); err != nil && !errors.Is(err, redis.ErrClosed) {
+			return err
+		}
+	}
+	return nil
 }

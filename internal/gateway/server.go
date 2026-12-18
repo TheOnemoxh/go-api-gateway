@@ -84,10 +84,11 @@ func (s *Server) Run(ctx context.Context) error {
 
 // Serve is Run with listeners supplied by the caller.
 func (s *Server) Serve(ctx context.Context, pubLn, admLn net.Listener) error {
-	hcCtx, stopHC := context.WithCancel(context.Background())
+	s.gw.Start(ctx)
+	bgCtx, stopBG := context.WithCancel(context.Background())
 	var wg sync.WaitGroup
-	wg.Go(func() { s.gw.RunHealthChecks(hcCtx) })
-	defer func() { stopHC(); wg.Wait() }()
+	wg.Go(func() { s.gw.RunBackground(bgCtx) })
+	defer func() { stopBG(); wg.Wait() }()
 
 	errc := make(chan error, 2)
 	serve := func(srv *http.Server, ln net.Listener, name string) {
