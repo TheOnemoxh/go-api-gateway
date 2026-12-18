@@ -17,12 +17,14 @@ import (
 
 	"github.com/TheOnemoxh/go-api-gateway/internal/auth"
 	"github.com/TheOnemoxh/go-api-gateway/internal/balancer"
+	"github.com/TheOnemoxh/go-api-gateway/internal/breaker"
 	"github.com/TheOnemoxh/go-api-gateway/internal/clientip"
 	"github.com/TheOnemoxh/go-api-gateway/internal/config"
 	"github.com/TheOnemoxh/go-api-gateway/internal/health"
 	"github.com/TheOnemoxh/go-api-gateway/internal/middleware"
 	"github.com/TheOnemoxh/go-api-gateway/internal/proxy"
 	"github.com/TheOnemoxh/go-api-gateway/internal/ratelimit"
+	"github.com/TheOnemoxh/go-api-gateway/internal/retry"
 	"github.com/TheOnemoxh/go-api-gateway/internal/router"
 )
 
@@ -31,6 +33,7 @@ type Gateway struct {
 	cfg      *config.Config
 	logger   *slog.Logger
 	pools    map[string]*balancer.Pool
+	breakers map[string]*breaker.Breaker
 	router   *router.Router
 	handler  http.Handler
 	checkers []*health.Checker
@@ -49,10 +52,25 @@ type Options struct {
 
 // New builds a gateway from a validated config.
 func New(cfg *config.Config, logger *slog.Logger, opts Options) (*Gateway, error) {
-	g := &Gateway{cfg: cfg, logger: logger, pools: make(map[string]*balancer.Pool, len(cfg.Upstreams))}
+	g := &Gateway{
+		cfg: cfg, logger: logger,
+		pools:    make(map[string]*balancer.Pool, len(cfg.Upstreams)),
+		breakers: map[string]*breaker.Breaker{},
+	}
+	upstreams := make(map[string]*proxy.Upstream, len(cfg.Upstreams))
 	for _, u := range cfg.Upstreams {
 		pool := balancer.NewPool(u, opts.Clock)
 		g.pools[u.Name] = pool
+		up := &proxy.Upstream{Pool: pool, Budget: retry.NewBudget(u.RetryBudget.Ratio, u.RetryBudget.MinPerSecond, nil)}
+		if cb := u.CircuitBreaker; cb != nil {
+			up.Breaker = breaker.New(u.Name, breaker.Settings{
+				Window: cb.Window.Std(), Buckets: cb.Buckets, MinRequests: cb.MinRequests,
+				FailureRatio: cb.FailureRatio, SlowCallDuration: cb.SlowCallDuration.Std(),
+				OpenTimeout: cb.OpenTimeout.Std(), HalfOpenProbes: cb.HalfOpenProbes,
+			}, nil, g.logBreaker)
+			g.breakers[u.Name] = up.Breaker
+		}
+		upstreams[u.Name] = up
 		if u.HealthCheck != nil {
 			g.checkers = append(g.checkers, health.NewChecker(pool, *u.HealthCheck, nil, logger, nil))
 		}
@@ -68,7 +86,7 @@ func New(cfg *config.Config, logger *slog.Logger, opts Options) (*Gateway, error
 	resolver := clientip.New(cfg.Server.TrustedPrefixes)
 	p := proxy.New(proxy.Options{
 		Router:    g.router,
-		Pools:     g.pools,
+		Upstreams: upstreams,
 		Resolver:  resolver,
 		Logger:    logger,
 		Transport: opts.Transport,
@@ -150,6 +168,18 @@ func (g *Gateway) buildRateLimit(override *redis.Client) (*ratelimit.Guard, map[
 	}
 	return ratelimit.NewGuard(shared, g.local, g.logger, nil), policies, nil
 }
+
+func (g *Gateway) logBreaker(name string, from, to breaker.State) {
+	level := slog.LevelInfo
+	if to == breaker.Open {
+		level = slog.LevelWarn
+	}
+	g.logger.Log(context.Background(), level, "circuit breaker state changed",
+		slog.String("upstream", name), slog.String("from", from.String()), slog.String("to", to.String()))
+}
+
+// Breakers returns the circuit breakers by upstream name.
+func (g *Gateway) Breakers() map[string]*breaker.Breaker { return g.breakers }
 
 // Handler returns the public HTTP handler.
 func (g *Gateway) Handler() http.Handler { return g.handler }

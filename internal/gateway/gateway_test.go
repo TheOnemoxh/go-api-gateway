@@ -11,6 +11,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -507,5 +508,162 @@ routes: [{name: r, path_prefix: /, auth: jwt, upstream: a}]`))
 	}
 	if err := g.Close(); err != nil {
 		t.Fatal(err)
+	}
+}
+
+// flaky returns a server that answers 503 until healthy is set.
+func flaky(t *testing.T, name string, healthy *atomic.Bool, hits *atomic.Int32) *httptest.Server {
+	t.Helper()
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hits.Add(1)
+		if !healthy.Load() {
+			w.WriteHeader(http.StatusServiceUnavailable)
+			_, _ = w.Write([]byte("down"))
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(echoed{Name: name, Method: r.Method, Path: r.URL.Path})
+	}))
+	t.Cleanup(srv.Close)
+	return srv
+}
+
+func TestRetriesGoToAnotherTarget(t *testing.T) {
+	var downHealthy, upHealthy atomic.Bool
+	upHealthy.Store(true)
+	var downHits, upHits atomic.Int32
+	down := flaky(t, "down", &downHealthy, &downHits)
+	good := flaky(t, "good", &upHealthy, &upHits)
+	gw := buildGateway(t, fmt.Sprintf(`
+upstreams: [{name: svc, targets: [{url: %q}, {url: %q}]}]
+routes:
+  - {name: r, path_prefix: /, upstream: svc, retries: {attempts: 2, backoff: 1ms, max_backoff: 2ms}}
+`, down.URL, good.URL))
+
+	for range 6 {
+		rec, e := do(t, gw, httptest.NewRequest(http.MethodGet, "/x", nil))
+		if rec.Code != 200 || e.Name != "good" {
+			t.Fatalf("GET with retries: %d %+v", rec.Code, e)
+		}
+	}
+	if downHits.Load() != 3 || upHits.Load() != 6 {
+		t.Errorf("hits down=%d good=%d, want 3 and 6", downHits.Load(), upHits.Load())
+	}
+
+	// POST is not idempotent: the 503 must reach the client untouched.
+	sawDown := false
+	for range 4 {
+		rec := httptest.NewRecorder()
+		gw.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/x", nil))
+		if rec.Code == http.StatusServiceUnavailable && rec.Body.String() == "down" {
+			sawDown = true
+		}
+	}
+	if !sawDown {
+		t.Error("POST was retried")
+	}
+}
+
+func TestRetryBudgetStopsRetryStorms(t *testing.T) {
+	var healthy atomic.Bool
+	var hits atomic.Int32
+	down := flaky(t, "down", &healthy, &hits)
+	gw := buildGateway(t, fmt.Sprintf(`
+upstreams:
+  - name: svc
+    targets: [{url: %q}]
+    retry_budget: {ratio: 0.1, min_per_second: 1}
+routes:
+  - {name: r, path_prefix: /, upstream: svc, retries: {attempts: 3, backoff: 1ms, max_backoff: 1ms}}
+`, down.URL))
+	for range 50 {
+		rec := httptest.NewRecorder()
+		gw.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/", nil))
+		if rec.Code != http.StatusServiceUnavailable {
+			t.Fatalf("status = %d", rec.Code)
+		}
+	}
+	// 50 requests; budget = max(1/s * 10s, 10% of 50) = 10 retries.
+	if got := hits.Load(); got != 60 {
+		t.Fatalf("upstream saw %d calls, want 50 + 10 budgeted retries", got)
+	}
+}
+
+func TestPerTryTimeoutRetries(t *testing.T) {
+	var calls atomic.Int32
+	slowThenFast := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if calls.Add(1) == 1 {
+			select {
+			case <-time.After(time.Second):
+			case <-r.Context().Done():
+			}
+			return
+		}
+		_, _ = w.Write([]byte("fast"))
+	}))
+	t.Cleanup(slowThenFast.Close)
+	gw := buildGateway(t, fmt.Sprintf(`
+upstreams: [{name: svc, targets: [{url: %q}]}]
+routes:
+  - {name: r, path_prefix: /, upstream: svc, timeout: 2s, retries: {attempts: 1, per_try_timeout: 50ms, backoff: 1ms, max_backoff: 1ms}}
+`, slowThenFast.URL))
+	rec := httptest.NewRecorder()
+	start := time.Now()
+	gw.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/", nil))
+	if rec.Code != 200 || rec.Body.String() != "fast" {
+		t.Fatalf("got %d %q", rec.Code, rec.Body)
+	}
+	if time.Since(start) > 500*time.Millisecond {
+		t.Fatalf("per-try timeout not applied: took %v", time.Since(start))
+	}
+}
+
+func TestCircuitBreakerOpensAndRecovers(t *testing.T) {
+	var healthy atomic.Bool
+	var hits atomic.Int32
+	svc := flaky(t, "svc", &healthy, &hits)
+	cfg, err := config.Parse(strings.NewReader(fmt.Sprintf(`
+upstreams:
+  - name: svc
+    targets: [{url: %q}]
+    circuit_breaker: {window: 10s, buckets: 10, min_requests: 5, failure_ratio: 0.5, open_timeout: 100ms, half_open_probes: 2}
+routes: [{name: r, path_prefix: /, upstream: svc}]
+`, svc.URL)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	g, err := New(cfg, slog.New(slog.NewTextHandler(io.Discard, nil)), Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	get := func() *httptest.ResponseRecorder {
+		rec := httptest.NewRecorder()
+		g.Handler().ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/", nil))
+		return rec
+	}
+	for range 5 {
+		get()
+	}
+	if g.Breakers()["svc"].State().String() != "open" {
+		t.Fatal("breaker did not open after 5 failures")
+	}
+	before := hits.Load()
+	rec := get()
+	if rec.Code != http.StatusServiceUnavailable || !strings.Contains(rec.Body.String(), "circuit breaker open") {
+		t.Fatalf("open breaker response: %d %s", rec.Code, rec.Body)
+	}
+	if hits.Load() != before {
+		t.Fatal("open breaker still sent traffic upstream")
+	}
+
+	healthy.Store(true)
+	time.Sleep(120 * time.Millisecond)
+	for range 2 {
+		if rec := get(); rec.Code != 200 {
+			t.Fatalf("half-open probe: %d", rec.Code)
+		}
+	}
+	if g.Breakers()["svc"].State().String() != "closed" {
+		t.Fatal("breaker did not close after successful probes")
 	}
 }

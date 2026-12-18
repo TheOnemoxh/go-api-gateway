@@ -184,6 +184,18 @@ routes: [{name: r, path_prefix: /, upstream: a}]`, "per microsecond"},
 rate_limit: {policies: [{requests: 1, period: 1s}]}
 upstreams: [{name: a, targets: [{url: "http://a"}]}]
 routes: [{name: r, path_prefix: /, upstream: a}]`, "name is required"},
+		{"bad breaker", `
+upstreams: [{name: a, targets: [{url: "http://a"}], circuit_breaker: {window: 50ms, buckets: 10, min_requests: -1, failure_ratio: 1.5, half_open_probes: -1}}]
+routes: [{name: r, path_prefix: /, upstream: a}]`, "at least 10ms"},
+		{"bad breaker buckets", `
+upstreams: [{name: a, targets: [{url: "http://a"}], circuit_breaker: {buckets: 500}}]
+routes: [{name: r, path_prefix: /, upstream: a}]`, "buckets must be between"},
+		{"bad retry budget", `
+upstreams: [{name: a, targets: [{url: "http://a"}], retry_budget: {ratio: 2}}]
+routes: [{name: r, path_prefix: /, upstream: a}]`, "retry_budget"},
+		{"bad retries", `
+upstreams: [{name: a, targets: [{url: "http://a"}]}]
+routes: [{name: r, path_prefix: /, upstream: a, timeout: 1s, retries: {attempts: 9, backoff: 1s, max_backoff: 10ms, per_try_timeout: 2s}}]`, "attempts must be between"},
 		{"no routes", `
 upstreams: [{name: a, targets: [{url: "http://a"}]}]`, "at least one route"},
 	}
@@ -248,6 +260,26 @@ upstreams: [{name: a, targets: [{url: "http://a"}]}]
 routes: [{name: r, path_prefix: /, upstream: a}]`))
 	if cfg2.Routes[0].Auth != AuthNone {
 		t.Errorf("default route auth = %q", cfg2.Routes[0].Auth)
+	}
+}
+
+func TestResilienceDefaults(t *testing.T) {
+	cfg, err := Parse(strings.NewReader(`
+upstreams: [{name: a, targets: [{url: "http://a"}], circuit_breaker: {}}]
+routes: [{name: r, path_prefix: /, upstream: a, retries: {attempts: 2}}]`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	cb := cfg.Upstreams[0].CircuitBreaker
+	if cb.Window.Std() != 10*time.Second || cb.Buckets != 10 || cb.MinRequests != 20 ||
+		cb.FailureRatio != 0.5 || cb.OpenTimeout.Std() != 15*time.Second || cb.HalfOpenProbes != 3 {
+		t.Errorf("breaker defaults: %+v", cb)
+	}
+	if b := cfg.Upstreams[0].RetryBudget; b.Ratio != 0.2 || b.MinPerSecond != 3 {
+		t.Errorf("budget defaults: %+v", b)
+	}
+	if r := cfg.Routes[0].Retries; r.Backoff.Std() != 25*time.Millisecond || r.MaxBackoff.Std() != 250*time.Millisecond {
+		t.Errorf("retry defaults: %+v", r)
 	}
 }
 

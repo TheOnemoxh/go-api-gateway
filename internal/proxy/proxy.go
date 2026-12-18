@@ -4,6 +4,7 @@ package proxy
 import (
 	"context"
 	"errors"
+	"io"
 	"log/slog"
 	"net"
 	"net/http"
@@ -13,25 +14,34 @@ import (
 	"time"
 
 	"github.com/TheOnemoxh/go-api-gateway/internal/balancer"
+	"github.com/TheOnemoxh/go-api-gateway/internal/breaker"
 	"github.com/TheOnemoxh/go-api-gateway/internal/clientip"
 	"github.com/TheOnemoxh/go-api-gateway/internal/middleware"
+	"github.com/TheOnemoxh/go-api-gateway/internal/retry"
 	"github.com/TheOnemoxh/go-api-gateway/internal/router"
 )
 
+// Upstream bundles what the proxy needs to send traffic to one upstream.
+type Upstream struct {
+	Pool    *balancer.Pool
+	Breaker *breaker.Breaker // nil when no circuit breaker is configured
+	Budget  *retry.Budget
+}
+
 // Handler routes a request, picks a target and reverse-proxies to it.
 type Handler struct {
-	router   *router.Router
-	pools    map[string]*balancer.Pool
-	resolver *clientip.Resolver
-	logger   *slog.Logger
-	rp       *httputil.ReverseProxy
-	stages   map[*router.Route]http.Handler
+	router    *router.Router
+	upstreams map[string]*Upstream
+	resolver  *clientip.Resolver
+	logger    *slog.Logger
+	rp        *httputil.ReverseProxy
+	stages    map[*router.Route]http.Handler
 }
 
 // Options configures a Handler.
 type Options struct {
 	Router    *router.Router
-	Pools     map[string]*balancer.Pool
+	Upstreams map[string]*Upstream
 	Resolver  *clientip.Resolver
 	Logger    *slog.Logger
 	Transport http.RoundTripper // nil uses NewTransport()
@@ -42,7 +52,7 @@ type Options struct {
 
 // New returns a proxy handler.
 func New(o Options) *Handler {
-	h := &Handler{router: o.Router, pools: o.Pools, resolver: o.Resolver, logger: o.Logger}
+	h := &Handler{router: o.Router, upstreams: o.Upstreams, resolver: o.Resolver, logger: o.Logger}
 	tr := o.Transport
 	if tr == nil {
 		tr = NewTransport()
@@ -94,9 +104,32 @@ var identityHeaders = []string{HeaderSubject, HeaderAuthMethod, "X-API-Key"}
 
 type attemptKey struct{}
 
+// attempt is the state of one try, shared between forward and the ReverseProxy hooks.
 type attempt struct {
 	route  *router.Route
 	target *balancer.Target
+	// overall is the request's deadline across all tries; the try's own context may
+	// be shorter (per_try_timeout).
+	overall context.Context
+	// canRetry is set when another try is allowed after this one.
+	canRetry bool
+	budget   *retry.Budget
+
+	// Set by the hooks.
+	ok    bool // the call counts as a success for the circuit breaker
+	retry bool // the hooks suppressed the response so forward tries again
+}
+
+// errRetry tells the ErrorHandler that ModifyResponse dropped a response to retry.
+var errRetry = errors.New("retrying on another target")
+
+// shouldRetry decides, once, whether a failed try is retried. It spends retry budget.
+func (a *attempt) shouldRetry() bool {
+	if !a.canRetry || a.overall.Err() != nil || !a.budget.TryRetry() {
+		return false
+	}
+	a.retry = true
+	return true
 }
 
 // ServeHTTP implements http.Handler.
@@ -134,21 +167,64 @@ func (h *Handler) forwarder(route *router.Route) http.Handler {
 
 func (h *Handler) forward(w http.ResponseWriter, r *http.Request, route *router.Route) {
 	info := middleware.InfoFrom(r.Context())
-	pool := h.pools[route.Upstream]
-	target := pool.Next()
-	if target == nil {
-		middleware.WriteError(w, r, http.StatusServiceUnavailable, "no healthy upstream target")
-		return
-	}
-	release := target.Acquire()
-	defer release()
-	info.Target = target.URL.Host
-	info.Attempts++
+	up := h.upstreams[route.Upstream]
 
-	ctx, cancel := context.WithTimeout(r.Context(), route.Timeout.Std())
+	overall, cancel := context.WithTimeout(r.Context(), route.Timeout.Std())
 	defer cancel()
-	ctx = context.WithValue(ctx, attemptKey{}, &attempt{route: route, target: target})
-	h.rp.ServeHTTP(w, r.WithContext(ctx))
+
+	tries := 1
+	rc := route.Retries
+	if rc != nil && retry.Idempotent(r) {
+		tries += rc.Attempts
+	}
+	up.Budget.RecordRequest()
+
+	var tried []*balancer.Target
+	for n := 1; ; n++ {
+		target := up.Pool.Next(tried...)
+		if target == nil && len(tried) > 0 {
+			target = up.Pool.Next() // every healthy target was tried: reuse one
+		}
+		if target == nil {
+			middleware.WriteError(w, r, http.StatusServiceUnavailable, "no healthy upstream target")
+			return
+		}
+		var done func(bool, time.Duration)
+		if up.Breaker != nil {
+			d, err := up.Breaker.Allow()
+			if err != nil {
+				info.CircuitOpen = true
+				middleware.WriteError(w, r, http.StatusServiceUnavailable, "circuit breaker open for upstream")
+				return
+			}
+			done = d
+		}
+		tried = append(tried, target)
+		info.Target = target.URL.Host
+		info.Attempts = n
+
+		a := &attempt{route: route, target: target, overall: overall, canRetry: n < tries, budget: up.Budget}
+		tryCtx, cancelTry := overall, context.CancelFunc(func() {})
+		if rc != nil && rc.PerTryTimeout > 0 {
+			tryCtx, cancelTry = context.WithTimeout(overall, rc.PerTryTimeout.Std())
+		}
+		release := target.Acquire()
+		start := time.Now()
+		h.rp.ServeHTTP(w, r.WithContext(context.WithValue(tryCtx, attemptKey{}, a)))
+		took := time.Since(start)
+		release()
+		cancelTry()
+		if done != nil {
+			done(a.ok, took)
+		}
+		if !a.retry {
+			return
+		}
+		if !retry.Sleep(overall, retry.Backoff(n, rc.Backoff.Std(), rc.MaxBackoff.Std())) {
+			middleware.WriteError(w, r, http.StatusGatewayTimeout, "upstream timed out")
+			return
+		}
+	}
 }
 
 func (h *Handler) rewrite(pr *httputil.ProxyRequest) {
@@ -188,9 +264,17 @@ func (h *Handler) rewrite(pr *httputil.ProxyRequest) {
 
 func (h *Handler) modifyResponse(resp *http.Response) error {
 	a := resp.Request.Context().Value(attemptKey{}).(*attempt)
+	a.ok = resp.StatusCode < http.StatusInternalServerError
 	switch resp.StatusCode {
 	case http.StatusBadGateway, http.StatusServiceUnavailable, http.StatusGatewayTimeout:
 		a.target.ReportFailure()
+		if a.shouldRetry() {
+			// Nothing has been written to the client yet, so this response can be
+			// dropped and the request sent to another target.
+			_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 64<<10))
+			_ = resp.Body.Close()
+			return errRetry
+		}
 	default:
 		a.target.ReportSuccess()
 	}
@@ -198,22 +282,28 @@ func (h *Handler) modifyResponse(resp *http.Response) error {
 }
 
 func (h *Handler) handleError(w http.ResponseWriter, r *http.Request, err error) {
-	a, _ := r.Context().Value(attemptKey{}).(*attempt)
+	a := r.Context().Value(attemptKey{}).(*attempt)
 	var maxBytes *http.MaxBytesError
 	switch {
+	case errors.Is(err, errRetry):
+		// modifyResponse already decided to retry; forward sends the next try.
 	case errors.As(err, &maxBytes):
+		a.ok = true // the client's fault, not the upstream's
 		middleware.WriteError(w, r, http.StatusRequestEntityTooLarge, "request body too large")
 	case errors.Is(err, context.Canceled):
 		// The client went away; the target did nothing wrong. Nobody reads this response.
+		a.ok = true
 		w.WriteHeader(499)
 	case errors.Is(err, context.DeadlineExceeded) || isTimeout(err):
-		if a != nil {
-			a.target.ReportFailure()
+		a.target.ReportFailure()
+		if a.shouldRetry() { // only a per-try timeout leaves time for another try
+			return
 		}
 		middleware.WriteError(w, r, http.StatusGatewayTimeout, "upstream timed out")
 	default:
-		if a != nil {
-			a.target.ReportFailure()
+		a.target.ReportFailure()
+		if a.shouldRetry() {
+			return
 		}
 		h.logger.Warn("upstream error",
 			slog.String("request_id", middleware.InfoFrom(r.Context()).RequestID),
