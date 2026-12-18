@@ -1,6 +1,7 @@
 package router
 
 import (
+	"fmt"
 	"testing"
 
 	"github.com/TheOnemoxh/go-api-gateway/internal/config"
@@ -117,4 +118,21 @@ func FuzzMatch(f *testing.F) {
 			_ = res.Route.Rewrite(path)
 		}
 	})
+}
+
+func BenchmarkMatch(b *testing.B) {
+	var routes []config.Route
+	for i := range 50 {
+		routes = append(routes, config.Route{
+			Name: fmt.Sprintf("r%d", i), PathPrefix: fmt.Sprintf("/api/v1/service-%d", i), Upstream: "u",
+		})
+	}
+	routes = append(routes, config.Route{Name: "wild", Host: "*.example.com", PathPrefix: "/", Upstream: "u"})
+	rt := New(routes)
+	b.ReportAllocs()
+	for b.Loop() {
+		if res := rt.Match("api.example.com", "/api/v1/service-42/orders/123", "GET"); res.Route == nil {
+			b.Fatal("no match")
+		}
+	}
 }
