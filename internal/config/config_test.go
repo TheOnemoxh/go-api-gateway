@@ -198,6 +198,14 @@ upstreams: [{name: a, targets: [{url: "http://a"}]}]
 routes: [{name: r, path_prefix: /, upstream: a, timeout: 1s, retries: {attempts: 9, backoff: 1s, max_backoff: 10ms, per_try_timeout: 2s}}]`, "attempts must be between"},
 		{"no routes", `
 upstreams: [{name: a, targets: [{url: "http://a"}]}]`, "at least one route"},
+		{"tracing without endpoint", `
+tracing: {enabled: true}
+upstreams: [{name: a, targets: [{url: "http://a"}]}]
+routes: [{name: r, path_prefix: /, upstream: a}]`, "tracing: endpoint"},
+		{"bad sample ratio", `
+tracing: {sample_ratio: 1.5}
+upstreams: [{name: a, targets: [{url: "http://a"}]}]
+routes: [{name: r, path_prefix: /, upstream: a}]`, "sample_ratio"},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
