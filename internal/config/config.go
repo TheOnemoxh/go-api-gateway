@@ -3,6 +3,8 @@ package config
 
 import (
 	"bytes"
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"io"
@@ -22,11 +24,82 @@ const (
 	BalancerLeastConn  = "least_conn"
 )
 
+// Auth modes a route can require.
+const (
+	AuthNone   = "none"
+	AuthJWT    = "jwt"
+	AuthAPIKey = "api_key"
+	AuthAny    = "any" // a valid JWT or a valid API key
+)
+
+// Rate limit keys and Redis failure modes.
+const (
+	KeySubject = "subject" // authenticated subject, falling back to client IP
+	KeyIP      = "ip"
+
+	OnRedisErrorLocal      = "local"
+	OnRedisErrorFailOpen   = "fail_open"
+	OnRedisErrorFailClosed = "fail_closed"
+)
+
 // Config is the root of the gateway configuration file.
 type Config struct {
 	Server    Server     `yaml:"server"`
+	Auth      Auth       `yaml:"auth"`
+	RateLimit RateLimit  `yaml:"rate_limit"`
 	Upstreams []Upstream `yaml:"upstreams"`
 	Routes    []Route    `yaml:"routes"`
+}
+
+// Auth configures the credential verifiers routes can require.
+type Auth struct {
+	JWT     *JWT     `yaml:"jwt"`
+	APIKeys []APIKey `yaml:"api_keys"`
+}
+
+// JWT configures bearer token verification against a JSON Web Key Set.
+type JWT struct {
+	// Exactly one of JWKSURL and JWKSFile must be set.
+	JWKSURL         string   `yaml:"jwks_url"`
+	JWKSFile        string   `yaml:"jwks_file"`
+	Issuer          string   `yaml:"issuer"`
+	Audience        string   `yaml:"audience"`
+	Algorithms      []string `yaml:"algorithms"`
+	Leeway          Duration `yaml:"leeway"`
+	RefreshInterval Duration `yaml:"refresh_interval"`
+}
+
+// APIKey is a client key stored only as the hex SHA-256 of its value.
+type APIKey struct {
+	ID     string `yaml:"id"`
+	SHA256 string `yaml:"sha256"`
+}
+
+// RateLimit holds the shared Redis store and the named policies routes refer to.
+type RateLimit struct {
+	Redis    *Redis            `yaml:"redis"`
+	Policies []RateLimitPolicy `yaml:"policies"`
+}
+
+// Redis is the connection used for distributed rate limiting.
+type Redis struct {
+	Addr        string   `yaml:"addr"`
+	Username    string   `yaml:"username"`
+	PasswordEnv string   `yaml:"password_env"`
+	DB          int      `yaml:"db"`
+	TLS         bool     `yaml:"tls"`
+	Timeout     Duration `yaml:"timeout"`
+}
+
+// RateLimitPolicy allows Requests per Period with up to Burst requests at once.
+type RateLimitPolicy struct {
+	Name         string   `yaml:"name"`
+	Requests     int      `yaml:"requests"`
+	Period       Duration `yaml:"period"`
+	Burst        int      `yaml:"burst"`
+	Key          string   `yaml:"key"`
+	PerRoute     bool     `yaml:"per_route"`
+	OnRedisError string   `yaml:"on_redis_error"`
 }
 
 // Server holds listener settings and transport limits for the public and admin servers.
@@ -89,6 +162,8 @@ type Route struct {
 	Upstream      string   `yaml:"upstream"`
 	Timeout       Duration `yaml:"timeout"`
 	MaxBodyBytes  int64    `yaml:"max_body_bytes"`
+	Auth          string   `yaml:"auth"`
+	RateLimit     string   `yaml:"rate_limit"`
 }
 
 // Duration is a time.Duration that unmarshals from strings such as "1.5s".
@@ -189,8 +264,36 @@ func (c *Config) applyDefaults() {
 			setDur(&u.Passive.EjectionTime, 30*time.Second)
 		}
 	}
+	if j := c.Auth.JWT; j != nil {
+		if len(j.Algorithms) == 0 {
+			j.Algorithms = []string{"RS256", "ES256"}
+		}
+		setDur(&j.Leeway, 30*time.Second)
+		setDur(&j.RefreshInterval, 10*time.Minute)
+	}
+	for i := range c.Auth.APIKeys {
+		c.Auth.APIKeys[i].SHA256 = strings.ToLower(c.Auth.APIKeys[i].SHA256)
+	}
+	if r := c.RateLimit.Redis; r != nil {
+		setDur(&r.Timeout, 50*time.Millisecond)
+	}
+	for i := range c.RateLimit.Policies {
+		p := &c.RateLimit.Policies[i]
+		if p.Burst == 0 {
+			p.Burst = p.Requests
+		}
+		if p.Key == "" {
+			p.Key = KeySubject
+		}
+		if p.OnRedisError == "" {
+			p.OnRedisError = OnRedisErrorLocal
+		}
+	}
 	for i := range c.Routes {
 		r := &c.Routes[i]
+		if r.Auth == "" {
+			r.Auth = AuthNone
+		}
 		setDur(&r.Timeout, 30*time.Second)
 		if r.MaxBodyBytes == 0 {
 			r.MaxBodyBytes = 10 << 20
@@ -206,6 +309,13 @@ func setDur(d *Duration, def time.Duration) {
 	if *d == 0 {
 		*d = Duration(def)
 	}
+}
+
+var validJWTAlgs = map[string]bool{
+	"RS256": true, "RS384": true, "RS512": true,
+	"PS256": true, "PS384": true, "PS512": true,
+	"ES256": true, "ES384": true, "ES512": true,
+	"EdDSA": true,
 }
 
 var validMethods = map[string]bool{
@@ -281,6 +391,72 @@ func (c *Config) Validate() error {
 		}
 	}
 
+	if j := c.Auth.JWT; j != nil {
+		if (j.JWKSURL == "") == (j.JWKSFile == "") {
+			add("auth.jwt: set exactly one of jwks_url and jwks_file")
+		}
+		if j.JWKSURL != "" {
+			if u, err := url.Parse(j.JWKSURL); err != nil || (u.Scheme != "https" && u.Scheme != "http") || u.Host == "" {
+				add("auth.jwt: jwks_url must be an absolute http(s) URL")
+			}
+		}
+		for _, a := range j.Algorithms {
+			if !validJWTAlgs[a] {
+				add("auth.jwt: algorithm %q is not allowed (use RS256/384/512, PS256/384/512, ES256/384/512 or EdDSA)", a)
+			}
+		}
+	}
+	keyIDs := map[string]bool{}
+	for i, k := range c.Auth.APIKeys {
+		if k.ID == "" {
+			add("auth.api_keys[%d]: id is required", i)
+		} else if keyIDs[k.ID] {
+			add("auth.api_keys: duplicate id %q", k.ID)
+		}
+		keyIDs[k.ID] = true
+		if b, err := hex.DecodeString(k.SHA256); err != nil || len(b) != sha256.Size {
+			add("auth.api_keys[%d]: sha256 must be 64 hex characters", i)
+		}
+	}
+
+	if r := c.RateLimit.Redis; r != nil && r.Addr == "" {
+		add("rate_limit.redis: addr is required")
+	}
+	policies := map[string]bool{}
+	for i := range c.RateLimit.Policies {
+		p := &c.RateLimit.Policies[i]
+		where := fmt.Sprintf("rate_limit.policies[%d]", i)
+		if p.Name == "" {
+			add("%s: name is required", where)
+		} else {
+			where = fmt.Sprintf("rate limit policy %q", p.Name)
+			if policies[p.Name] {
+				add("%s: duplicate name", where)
+			}
+			policies[p.Name] = true
+		}
+		if p.Requests < 1 {
+			add("%s: requests must be at least 1", where)
+		}
+		if p.Period.Std() < time.Second {
+			add("%s: period must be at least 1s", where)
+		}
+		if p.Requests > 0 && p.Period.Std()/time.Duration(p.Requests) < time.Microsecond {
+			add("%s: more than one request per microsecond is not supported", where)
+		}
+		if p.Burst < 1 {
+			add("%s: burst must be at least 1", where)
+		}
+		if p.Key != KeySubject && p.Key != KeyIP {
+			add("%s: key must be %q or %q", where, KeySubject, KeyIP)
+		}
+		switch p.OnRedisError {
+		case OnRedisErrorLocal, OnRedisErrorFailOpen, OnRedisErrorFailClosed:
+		default:
+			add("%s: on_redis_error must be local, fail_open or fail_closed", where)
+		}
+	}
+
 	if len(c.Routes) == 0 {
 		add("at least one route is required")
 	}
@@ -321,6 +497,26 @@ func (c *Config) Validate() error {
 		}
 		if r.MaxBodyBytes < 0 {
 			add("%s: max_body_bytes must not be negative", where)
+		}
+		switch r.Auth {
+		case AuthNone:
+		case AuthJWT:
+			if c.Auth.JWT == nil {
+				add("%s: auth jwt requires auth.jwt", where)
+			}
+		case AuthAPIKey:
+			if len(c.Auth.APIKeys) == 0 {
+				add("%s: auth api_key requires auth.api_keys", where)
+			}
+		case AuthAny:
+			if c.Auth.JWT == nil && len(c.Auth.APIKeys) == 0 {
+				add("%s: auth any requires auth.jwt or auth.api_keys", where)
+			}
+		default:
+			add("%s: auth must be none, jwt, api_key or any", where)
+		}
+		if r.RateLimit != "" && !policies[r.RateLimit] {
+			add("%s: unknown rate limit policy %q", where, r.RateLimit)
 		}
 	}
 	return errors.Join(errs...)

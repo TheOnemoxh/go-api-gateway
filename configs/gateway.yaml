@@ -10,6 +10,38 @@ server:
   # Networks whose X-Forwarded-For is believed (load balancer, ingress).
   trusted_proxies: ["172.16.0.0/12", "10.0.0.0/8"]
 
+auth:
+  jwt:
+    # Public keys of the identity provider. The demo serves a generated set.
+    jwks_url: http://jwks:8080/.well-known/jwks.json
+    issuer: https://auth.demo.local
+    audience: go-api-gateway
+    algorithms: [RS256, ES256]
+    leeway: 30s
+    refresh_interval: 10m
+  api_keys:
+    # Only the SHA-256 of each key is stored. Generate one with:
+    #   echo -n "$KEY" | gateway -hash-api-key
+    - id: partner-acme
+      sha256: c48a01f49fd0f2cc404bc3cbbc80e91457a3d41bb429a695243de4c61794155c # "demo-key"
+
+rate_limit:
+  redis:
+    addr: redis:6379
+    timeout: 50ms
+  policies:
+    - name: standard
+      requests: 100
+      period: 1m
+      burst: 20
+      key: subject          # authenticated subject, or client IP when anonymous
+      on_redis_error: local # fall back to per-instance limits while Redis is down
+    - name: anonymous
+      requests: 30
+      period: 1m
+      key: ip
+      on_redis_error: fail_open
+
 upstreams:
   - name: orders
     balancer: round_robin
@@ -51,6 +83,8 @@ routes:
     path_prefix: /api/orders
     methods: [GET, POST]
     rewrite_prefix: /orders
+    auth: jwt
+    rate_limit: standard
     upstream: orders
     timeout: 5s
     max_body_bytes: 1048576
@@ -58,6 +92,8 @@ routes:
   - name: users-api
     path_prefix: /api/users
     strip_prefix: true
+    auth: any
+    rate_limit: standard
     upstream: users
     timeout: 3s
 
@@ -65,5 +101,6 @@ routes:
     path_prefix: /api/catalog
     methods: [GET]
     strip_prefix: true
+    rate_limit: anonymous
     upstream: catalog
     timeout: 2s

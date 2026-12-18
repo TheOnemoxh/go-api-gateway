@@ -125,6 +125,65 @@ routes: [{name: r, path_prefix: /, upstream: a}]`, "trusted_proxies"},
 server: {listen: ":1", admin_listen: ":1"}
 upstreams: [{name: a, targets: [{url: "http://a"}]}]
 routes: [{name: r, path_prefix: /, upstream: a}]`, "must differ"},
+		{"jwt without source", `
+auth: {jwt: {issuer: x}}
+upstreams: [{name: a, targets: [{url: "http://a"}]}]
+routes: [{name: r, path_prefix: /, upstream: a}]`, "exactly one of jwks_url and jwks_file"},
+		{"jwt both sources", `
+auth: {jwt: {jwks_url: "https://x/jwks", jwks_file: /tmp/j}}
+upstreams: [{name: a, targets: [{url: "http://a"}]}]
+routes: [{name: r, path_prefix: /, upstream: a}]`, "exactly one of"},
+		{"jwt relative url", `
+auth: {jwt: {jwks_url: "/jwks"}}
+upstreams: [{name: a, targets: [{url: "http://a"}]}]
+routes: [{name: r, path_prefix: /, upstream: a}]`, "jwks_url must be"},
+		{"jwt hmac alg", `
+auth: {jwt: {jwks_file: /j, algorithms: [HS256]}}
+upstreams: [{name: a, targets: [{url: "http://a"}]}]
+routes: [{name: r, path_prefix: /, upstream: a}]`, `algorithm "HS256" is not allowed`},
+		{"api key bad hash", `
+auth: {api_keys: [{id: k, sha256: abc}]}
+upstreams: [{name: a, targets: [{url: "http://a"}]}]
+routes: [{name: r, path_prefix: /, upstream: a}]`, "64 hex characters"},
+		{"api key duplicate id", `
+auth: {api_keys: [{id: k, sha256: ` + strings.Repeat("a", 64) + `}, {id: k, sha256: ` + strings.Repeat("b", 64) + `}]}
+upstreams: [{name: a, targets: [{url: "http://a"}]}]
+routes: [{name: r, path_prefix: /, upstream: a}]`, "duplicate id"},
+		{"api key no id", `
+auth: {api_keys: [{sha256: ` + strings.Repeat("a", 64) + `}]}
+upstreams: [{name: a, targets: [{url: "http://a"}]}]
+routes: [{name: r, path_prefix: /, upstream: a}]`, "id is required"},
+		{"route jwt without config", `
+upstreams: [{name: a, targets: [{url: "http://a"}]}]
+routes: [{name: r, path_prefix: /, auth: jwt, upstream: a}]`, "requires auth.jwt"},
+		{"route api_key without keys", `
+upstreams: [{name: a, targets: [{url: "http://a"}]}]
+routes: [{name: r, path_prefix: /, auth: api_key, upstream: a}]`, "requires auth.api_keys"},
+		{"route any without anything", `
+upstreams: [{name: a, targets: [{url: "http://a"}]}]
+routes: [{name: r, path_prefix: /, auth: any, upstream: a}]`, "requires auth.jwt or auth.api_keys"},
+		{"route bad auth", `
+upstreams: [{name: a, targets: [{url: "http://a"}]}]
+routes: [{name: r, path_prefix: /, auth: basic, upstream: a}]`, "auth must be"},
+		{"unknown policy", `
+upstreams: [{name: a, targets: [{url: "http://a"}]}]
+routes: [{name: r, path_prefix: /, rate_limit: gold, upstream: a}]`, `unknown rate limit policy "gold"`},
+		{"redis without addr", `
+rate_limit: {redis: {db: 1}}
+upstreams: [{name: a, targets: [{url: "http://a"}]}]
+routes: [{name: r, path_prefix: /, upstream: a}]`, "addr is required"},
+		{"bad policy", `
+rate_limit: {policies: [{name: p, requests: 0, period: 100ms, burst: -1, key: user, on_redis_error: retry}, {name: p, requests: 1, period: 1s}]}
+upstreams: [{name: a, targets: [{url: "http://a"}]}]
+routes: [{name: r, path_prefix: /, upstream: a}]`, "requests must be at least 1"},
+		{"policy too fast", `
+rate_limit: {policies: [{name: p, requests: 2000000, period: 1s}]}
+upstreams: [{name: a, targets: [{url: "http://a"}]}]
+routes: [{name: r, path_prefix: /, upstream: a}]`, "per microsecond"},
+		{"policy no name", `
+rate_limit: {policies: [{requests: 1, period: 1s}]}
+upstreams: [{name: a, targets: [{url: "http://a"}]}]
+routes: [{name: r, path_prefix: /, upstream: a}]`, "name is required"},
 		{"no routes", `
 upstreams: [{name: a, targets: [{url: "http://a"}]}]`, "at least one route"},
 	}
@@ -138,6 +197,57 @@ upstreams: [{name: a, targets: [{url: "http://a"}]}]`, "at least one route"},
 				t.Fatalf("error %q does not contain %q", err, tc.want)
 			}
 		})
+	}
+}
+
+func TestBadPolicyReportsEveryField(t *testing.T) {
+	_, err := Parse(strings.NewReader(`
+rate_limit: {policies: [{name: p, requests: 0, period: 100ms, burst: -1, key: user, on_redis_error: retry}, {name: p, requests: 1, period: 1s}]}
+upstreams: [{name: a, targets: [{url: "http://a"}]}]
+routes: [{name: r, path_prefix: /, upstream: a}]`))
+	for _, want := range []string{"requests must be", "period must be", "burst must be", "key must be", "on_redis_error", "duplicate name"} {
+		if err == nil || !strings.Contains(err.Error(), want) {
+			t.Errorf("missing %q in %v", want, err)
+		}
+	}
+}
+
+func TestAuthAndRateLimitDefaults(t *testing.T) {
+	cfg, err := Parse(strings.NewReader(`
+auth:
+  jwt: {jwks_url: "https://idp.example/jwks"}
+  api_keys: [{id: k, sha256: ` + strings.Repeat("AB", 32) + `}]
+rate_limit:
+  redis: {addr: "redis:6379"}
+  policies: [{name: p, requests: 60, period: 1m}]
+upstreams: [{name: a, targets: [{url: "http://a"}]}]
+routes: [{name: r, path_prefix: /, auth: any, rate_limit: p, upstream: a}]`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	j := cfg.Auth.JWT
+	if len(j.Algorithms) != 2 || j.Leeway.Std() != 30*time.Second || j.RefreshInterval.Std() != 10*time.Minute {
+		t.Errorf("jwt defaults: %+v", j)
+	}
+	if cfg.Auth.APIKeys[0].SHA256 != strings.Repeat("ab", 32) {
+		t.Error("api key digest not lower-cased")
+	}
+	if cfg.RateLimit.Redis.Timeout.Std() != 50*time.Millisecond {
+		t.Error("redis timeout default")
+	}
+	p := cfg.RateLimit.Policies[0]
+	if p.Burst != 60 || p.Key != KeySubject || p.OnRedisError != OnRedisErrorLocal {
+		t.Errorf("policy defaults: %+v", p)
+	}
+	r := cfg.Routes[0]
+	if r.Auth != AuthAny {
+		t.Errorf("route auth = %q", r.Auth)
+	}
+	cfg2, _ := Parse(strings.NewReader(`
+upstreams: [{name: a, targets: [{url: "http://a"}]}]
+routes: [{name: r, path_prefix: /, upstream: a}]`))
+	if cfg2.Routes[0].Auth != AuthNone {
+		t.Errorf("default route auth = %q", cfg2.Routes[0].Auth)
 	}
 }
 
