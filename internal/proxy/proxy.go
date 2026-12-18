@@ -25,6 +25,7 @@ type Handler struct {
 	resolver *clientip.Resolver
 	logger   *slog.Logger
 	rp       *httputil.ReverseProxy
+	stages   map[*router.Route]http.Handler
 }
 
 // Options configures a Handler.
@@ -34,6 +35,9 @@ type Options struct {
 	Resolver  *clientip.Resolver
 	Logger    *slog.Logger
 	Transport http.RoundTripper // nil uses NewTransport()
+	// RouteMiddleware returns the stages (auth, rate limiting, ...) that run for a
+	// route after it matched and before the request is forwarded. It may be nil.
+	RouteMiddleware func(*router.Route) []middleware.Middleware
 }
 
 // New returns a proxy handler.
@@ -50,6 +54,14 @@ func New(o Options) *Handler {
 		ErrorHandler:   h.handleError,
 		ModifyResponse: h.modifyResponse,
 		ErrorLog:       slog.NewLogLogger(o.Logger.Handler(), slog.LevelWarn),
+	}
+	h.stages = make(map[*router.Route]http.Handler, len(o.Router.Routes()))
+	for _, route := range o.Router.Routes() {
+		var mws []middleware.Middleware
+		if o.RouteMiddleware != nil {
+			mws = o.RouteMiddleware(route)
+		}
+		h.stages[route] = middleware.Chain(h.forwarder(route), mws...)
 	}
 	return h
 }
@@ -71,6 +83,14 @@ func NewTransport() *http.Transport {
 		ExpectContinueTimeout: time.Second,
 	}
 }
+
+// Headers that carry the caller's identity to upstreams.
+const (
+	HeaderSubject    = "X-Auth-Subject"
+	HeaderAuthMethod = "X-Auth-Method"
+)
+
+var identityHeaders = []string{HeaderSubject, HeaderAuthMethod, "X-API-Key"}
 
 type attemptKey struct{}
 
@@ -102,7 +122,18 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if r.Body != nil && r.Body != http.NoBody {
 		r.Body = http.MaxBytesReader(w, r.Body, route.MaxBodyBytes)
 	}
+	h.stages[route].ServeHTTP(w, r)
+}
 
+// forwarder returns the final stage for route: pick a target and proxy to it.
+func (h *Handler) forwarder(route *router.Route) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		h.forward(w, r, route)
+	})
+}
+
+func (h *Handler) forward(w http.ResponseWriter, r *http.Request, route *router.Route) {
+	info := middleware.InfoFrom(r.Context())
 	pool := h.pools[route.Upstream]
 	target := pool.Next()
 	if target == nil {
@@ -141,7 +172,18 @@ func (h *Handler) rewrite(pr *httputil.ProxyRequest) {
 		}
 	}
 	pr.SetXForwarded()
-	out.Header.Set(middleware.HeaderRequestID, middleware.InfoFrom(pr.In.Context()).RequestID)
+	info := middleware.InfoFrom(pr.In.Context())
+	out.Header.Set(middleware.HeaderRequestID, info.RequestID)
+
+	// Identity headers are only ever set by the gateway. Inbound copies are dropped so
+	// a client cannot claim to be someone else, and API keys never reach upstreams.
+	for _, name := range identityHeaders {
+		out.Header.Del(name)
+	}
+	if info.Subject != "" {
+		out.Header.Set(HeaderSubject, info.Subject)
+		out.Header.Set(HeaderAuthMethod, info.AuthMethod)
+	}
 }
 
 func (h *Handler) modifyResponse(resp *http.Response) error {

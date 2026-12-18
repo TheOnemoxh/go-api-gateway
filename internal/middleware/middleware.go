@@ -24,6 +24,11 @@ type Info struct {
 	Upstream  string
 	Target    string
 	Attempts  int
+	// Subject is the authenticated caller (JWT sub or API key ID), empty when anonymous.
+	Subject    string
+	AuthMethod string
+	// RateLimited is set when the request was rejected by a rate limit policy.
+	RateLimited bool
 }
 
 type infoKey struct{}
@@ -112,6 +117,8 @@ func AccessLog(logger *slog.Logger) Middleware {
 				slog.String("upstream", info.Upstream),
 				slog.String("target", info.Target),
 				slog.Int("attempts", info.Attempts),
+				slog.String("subject", info.Subject),
+				slog.Bool("rate_limited", info.RateLimited),
 			)
 		})
 	}
