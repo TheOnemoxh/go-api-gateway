@@ -2,7 +2,7 @@
 
 An API gateway written from scratch in Go: it sits in front of several HTTP services and gives them routing, load balancing, health checking, authentication, distributed rate limiting, circuit breaking and observability.
 
-> Work in progress. Milestones 1 to 3 are done; see the [roadmap](#roadmap).
+> Work in progress. Milestones 1 to 4 are done; see the [roadmap](#roadmap).
 
 ## Features
 
@@ -16,7 +16,8 @@ An API gateway written from scratch in Go: it sits in front of several HTTP serv
 | Distributed rate limiting | GCRA in a single atomic Redis Lua script, shared by every gateway instance. Per subject or per IP, optionally per route. `RateLimit-Policy`, `RateLimit` and `Retry-After` headers. Per-policy behaviour when Redis is down: local fallback, fail open or fail closed. See [ADR 0002](docs/adr/0002-gcra-in-redis-for-rate-limiting.md). |
 | Resilience | Circuit breaker per upstream over a rolling window (failure ratio and slow calls, half-open probes). Retries of idempotent requests on another target with exponential backoff, full jitter and a per-try timeout, capped by a retry budget so retries cannot multiply load. See [ADR 0003](docs/adr/0003-resilience-breaker-and-retry-budget.md). |
 | Safety | Per-route timeout (504), body size limit (413, also for chunked bodies), header size and slowloris timeouts, real client IP only from trusted proxies. |
-| Operations | Strict YAML config (unknown keys rejected, every error reported at once), JSON logs with `log/slog`, `/healthz` and `/readyz`, graceful shutdown that drains in-flight requests. |
+| Observability | Prometheus metrics (requests, latency histograms, upstream tries, retries, rate limit decisions, breaker state, live target health) and OpenTelemetry traces over OTLP with W3C `traceparent` propagated to upstreams: one server span per request, one client span per upstream try. |
+| Operations | Strict YAML config (unknown keys rejected, every error reported at once), hot reload on `SIGHUP` or `POST /admin/reload` without dropping requests, token-protected admin API, JSON logs with `log/slog`, `/healthz` and `/readyz`, graceful shutdown that drains in-flight requests. See [ADR 0004](docs/adr/0004-hot-reload-by-swapping-immutable-gateways.md). |
 
 ## Quick start
 
@@ -65,9 +66,49 @@ routes:
     upstream: orders
     timeout: 5s
     max_body_bytes: 1048576
+
+tracing: { enabled: true, endpoint: http://jaeger:4318/v1/traces, sample_ratio: 0.1 }
 ```
 
 The full example is in [`configs/gateway.yaml`](configs/gateway.yaml).
+
+## Admin API and metrics
+
+The admin listener (`admin_listen`, `:9090` by default) is meant for the internal network only.
+
+| Endpoint | Auth | What it returns |
+| --- | --- | --- |
+| `GET /healthz` | none | `ok` while the process is up (liveness) |
+| `GET /readyz` | none | `ready`, or 503 while draining on shutdown (readiness) |
+| `GET /metrics` | none | Prometheus exposition format |
+| `GET /admin/routes` | bearer | Routes currently loaded, with auth, rate limit, timeout and retries |
+| `GET /admin/upstreams` | bearer | Every target's health, ejection and in-flight count, and each circuit breaker's state and window counts |
+| `POST /admin/reload` | bearer | Reloads the config file; 422 with the reason if it is invalid, keeping the running config |
+
+The bearer token is read at startup from the environment variable named by `server.admin_token_env`; without it the `/admin` endpoints answer 404.
+
+```bash
+export GATEWAY_ADMIN_TOKEN=$(openssl rand -hex 24)
+curl -s -H "Authorization: Bearer $GATEWAY_ADMIN_TOKEN" localhost:9090/admin/upstreams | jq
+kill -HUP "$(pidof gateway)"     # same as POST /admin/reload
+```
+
+Main metrics:
+
+| Metric | Labels |
+| --- | --- |
+| `gateway_requests_total` | `route`, `method`, `code` |
+| `gateway_request_duration_seconds` (histogram) | `route` |
+| `gateway_requests_in_flight` | |
+| `gateway_upstream_attempts_total` | `upstream`, `result` |
+| `gateway_upstream_duration_seconds` (histogram) | `upstream` |
+| `gateway_retries_total` | `upstream` |
+| `gateway_ratelimit_decisions_total` | `policy`, `route`, `source` (`redis`, `local`, `fail_open`, ...), `decision` |
+| `gateway_circuit_breaker_state` | `upstream` (0 closed, 1 open, 2 half-open) |
+| `gateway_upstream_target_healthy`, `gateway_upstream_target_in_flight` | `upstream`, `target` |
+| `gateway_config_reloads_total` | `result` |
+
+Label values come from the configuration (route and upstream names) or small fixed sets, never from the request path, so cardinality stays bounded whatever clients send.
 
 ## Error responses
 
@@ -108,7 +149,7 @@ make vuln    # govulncheck
 - [x] Milestone 1: config, router, reverse proxy, load balancing, health checks, graceful shutdown, CI
 - [x] Milestone 2: JWT/JWKS and API key auth, distributed rate limiting (GCRA in Redis with Lua)
 - [x] Milestone 3: circuit breaker, retry budget, mock upstream with fault injection
-- [ ] Milestone 4: Prometheus metrics, OpenTelemetry traces, admin API, hot reload
+- [x] Milestone 4: Prometheus metrics, OpenTelemetry traces, admin API, hot reload
 - [ ] Milestone 5: docker-compose demo with Grafana and k6, end-to-end tests, benchmarks
 
 ## License

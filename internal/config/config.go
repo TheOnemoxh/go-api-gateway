@@ -45,10 +45,19 @@ const (
 // Config is the root of the gateway configuration file.
 type Config struct {
 	Server    Server     `yaml:"server"`
+	Tracing   Tracing    `yaml:"tracing"`
 	Auth      Auth       `yaml:"auth"`
 	RateLimit RateLimit  `yaml:"rate_limit"`
 	Upstreams []Upstream `yaml:"upstreams"`
 	Routes    []Route    `yaml:"routes"`
+}
+
+// Tracing configures OpenTelemetry trace export over OTLP/HTTP.
+type Tracing struct {
+	Enabled     bool    `yaml:"enabled"`
+	Endpoint    string  `yaml:"endpoint"`
+	ServiceName string  `yaml:"service_name"`
+	SampleRatio float64 `yaml:"sample_ratio"`
 }
 
 // Auth configures the credential verifiers routes can require.
@@ -113,6 +122,9 @@ type Server struct {
 	ShutdownTimeout   Duration `yaml:"shutdown_timeout"`
 	MaxHeaderBytes    int      `yaml:"max_header_bytes"`
 	TrustedProxies    []string `yaml:"trusted_proxies"`
+	// AdminTokenEnv names the environment variable holding the bearer token for the
+	// /admin API. Without it the admin API is disabled (health and metrics still work).
+	AdminTokenEnv string `yaml:"admin_token_env"`
 
 	// TrustedPrefixes is TrustedProxies parsed during validation.
 	TrustedPrefixes []netip.Prefix `yaml:"-"`
@@ -267,6 +279,12 @@ func (c *Config) applyDefaults() {
 	if s.MaxHeaderBytes == 0 {
 		s.MaxHeaderBytes = 64 << 10
 	}
+	if c.Tracing.ServiceName == "" {
+		c.Tracing.ServiceName = "go-api-gateway"
+	}
+	if c.Tracing.SampleRatio == 0 {
+		c.Tracing.SampleRatio = 1
+	}
 	for i := range c.Upstreams {
 		u := &c.Upstreams[i]
 		if u.Balancer == "" {
@@ -395,6 +413,14 @@ func (c *Config) Validate() error {
 	}
 	if c.Server.Listen == c.Server.AdminListen {
 		add("server: listen and admin_listen must differ")
+	}
+	if t := c.Tracing; t.Enabled {
+		if u, err := url.Parse(t.Endpoint); err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
+			add("tracing: endpoint must be an absolute http(s) URL such as http://jaeger:4318/v1/traces")
+		}
+	}
+	if c.Tracing.SampleRatio < 0 || c.Tracing.SampleRatio > 1 {
+		add("tracing: sample_ratio must be in (0, 1]")
 	}
 
 	if len(c.Upstreams) == 0 {
