@@ -3,7 +3,7 @@ VERSION   ?= $(shell git describe --tags --always --dirty 2>/dev/null || echo de
 LDFLAGS   := -s -w -X main.version=$(VERSION)
 IMAGE     ?= go-api-gateway
 
-.PHONY: build run test race cover fuzz bench lint vuln docker tidy
+.PHONY: build run test race cover fuzz bench lint vuln docker tidy demo-up demo-down demo-smoke demo-ratelimit demo-load demo-chaos
 
 build: ## Build the gateway binary into bin/
 	CGO_ENABLED=0 $(GO) build -trimpath -ldflags="$(LDFLAGS)" -o bin/gateway ./cmd/gateway
@@ -24,7 +24,7 @@ cover: ## Coverage across all internal packages
 fuzz: ## Short fuzzing pass on the route matcher
 	$(GO) test -run='^$$' -fuzz=FuzzMatch -fuzztime=30s ./internal/router
 
-bench: ## Benchmarks
+bench: ## Benchmarks (set REDIS_ADDR to include the Redis limiter)
 	$(GO) test -run='^$$' -bench=. -benchmem ./...
 
 lint: ## golangci-lint
@@ -38,3 +38,21 @@ docker: ## Build the container image
 
 tidy:
 	$(GO) mod tidy
+
+demo-up: ## Start the docker-compose demo
+	docker compose up -d --build --wait
+
+demo-down: ## Stop the demo and remove its volumes
+	docker compose down -v
+
+demo-smoke: ## k6 smoke test against the demo
+	docker compose run --rm k6 run /scripts/smoke.js
+
+demo-ratelimit: ## k6: distributed rate limit across both instances
+	docker compose run --rm k6 run /scripts/ratelimit.js
+
+demo-load: ## k6: steady mixed load (RATE, DURATION, SUBJECTS)
+	docker compose run --rm -e RATE=$(or $(RATE),150) -e DURATION=$(or $(DURATION),2m) k6 run /scripts/load.js
+
+demo-chaos: ## k6: fault injection while traffic flows
+	docker compose run --rm k6 run /scripts/chaos.js

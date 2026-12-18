@@ -7,8 +7,9 @@ server:
   write_timeout: 60s
   idle_timeout: 120s
   shutdown_timeout: 15s
-  # Networks whose X-Forwarded-For is believed (load balancer, ingress).
-  trusted_proxies: ["172.16.0.0/12", "10.0.0.0/8"]
+  # Only the demo's nginx load balancer (fixed address in docker-compose.yml) may set
+  # X-Forwarded-For; anyone else's copy is ignored when finding the client IP.
+  trusted_proxies: ["10.89.0.10/32"]
   # Bearer token for /admin/* on the admin port. Unset or empty disables the admin API;
   # /healthz, /readyz and /metrics stay available.
   admin_token_env: GATEWAY_ADMIN_TOKEN
@@ -23,7 +24,7 @@ tracing:
 auth:
   jwt:
     # Public keys of the identity provider. The demo serves a generated set.
-    jwks_url: http://jwks:8080/.well-known/jwks.json
+    jwks_url: http://idp:8080/.well-known/jwks.json
     issuer: https://auth.demo.local
     audience: go-api-gateway
     algorithms: [RS256, ES256]
@@ -69,6 +70,7 @@ upstreams:
     passive:
       max_failures: 5
       ejection_time: 30s
+      max_ejection_percent: 50 # never eject both targets; the breaker handles that case
     circuit_breaker:
       window: 10s
       buckets: 10
