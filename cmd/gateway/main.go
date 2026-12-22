@@ -13,10 +13,12 @@ import (
 	"os/signal"
 	"strings"
 	"syscall"
+	"time"
 
 	"github.com/TheOnemoxh/go-api-gateway/internal/auth"
 	"github.com/TheOnemoxh/go-api-gateway/internal/config"
 	"github.com/TheOnemoxh/go-api-gateway/internal/gateway"
+	"github.com/TheOnemoxh/go-api-gateway/internal/telemetry"
 )
 
 // version is set at build time with -ldflags "-X main.version=...".
@@ -72,14 +74,46 @@ func run() error {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 
-	logger.Info("starting gateway",
-		slog.String("version", version),
-		slog.Int("routes", len(cfg.Routes)),
-		slog.Int("upstreams", len(cfg.Upstreams)))
-	gw, err := gateway.New(cfg, logger, gateway.Options{})
+	tracer, err := telemetry.NewTracer(ctx, cfg.Tracing, version)
 	if err != nil {
 		return err
 	}
-	defer gw.Close()
-	return gateway.NewServer(gw, cfg.Server, logger).Run(ctx)
+	defer func() {
+		shutdownCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		if err := tracer.Shutdown(shutdownCtx); err != nil {
+			logger.Warn("flushing traces", slog.Any("error", err))
+		}
+	}()
+
+	logger.Info("starting gateway",
+		slog.String("version", version),
+		slog.Int("routes", len(cfg.Routes)),
+		slog.Int("upstreams", len(cfg.Upstreams)),
+		slog.Bool("tracing", cfg.Tracing.Enabled))
+	metrics := telemetry.NewMetrics()
+	metrics.SetBuildInfo(version)
+	rl, err := gateway.NewReloader(cfg, func() (*config.Config, error) { return config.Load(*configPath) },
+		logger, gateway.Options{Metrics: metrics, Tracer: tracer})
+	if err != nil {
+		return err
+	}
+	go reloadOnSIGHUP(ctx, rl, logger)
+	return gateway.NewServer(rl, cfg.Server, logger).Run(ctx)
+}
+
+// reloadOnSIGHUP reloads the configuration file each time the process gets SIGHUP.
+func reloadOnSIGHUP(ctx context.Context, rl *gateway.Reloader, logger *slog.Logger) {
+	hup := make(chan os.Signal, 1)
+	signal.Notify(hup, syscall.SIGHUP)
+	defer signal.Stop(hup)
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-hup:
+			logger.Info("SIGHUP received, reloading configuration")
+			_ = rl.Reload(ctx) // failures are logged and counted by the reloader
+		}
+	}
 }

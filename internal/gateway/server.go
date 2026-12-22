@@ -7,7 +7,7 @@ import (
 	"log/slog"
 	"net"
 	"net/http"
-	"sync"
+	"os"
 	"sync/atomic"
 	"time"
 
@@ -16,22 +16,30 @@ import (
 
 // Server runs the public listener and the admin listener with graceful shutdown.
 type Server struct {
-	gw       *Gateway
-	cfg      config.Server
-	logger   *slog.Logger
-	draining atomic.Bool
+	rl         *Reloader
+	cfg        config.Server
+	logger     *slog.Logger
+	adminToken string
+	draining   atomic.Bool
 
 	public *http.Server
 	admin  *http.Server
 }
 
-// NewServer wires the gateway into HTTP servers with the configured limits.
-func NewServer(gw *Gateway, cfg config.Server, logger *slog.Logger) *Server {
-	s := &Server{gw: gw, cfg: cfg, logger: logger}
+// NewServer wires the reloader into HTTP servers with the configured limits. The
+// admin token is read once from the variable named by cfg.AdminTokenEnv.
+func NewServer(rl *Reloader, cfg config.Server, logger *slog.Logger) *Server {
+	s := &Server{rl: rl, cfg: cfg, logger: logger}
+	if cfg.AdminTokenEnv != "" {
+		s.adminToken = os.Getenv(cfg.AdminTokenEnv)
+		if s.adminToken == "" {
+			logger.Warn("admin API disabled: token variable is empty", slog.String("env", cfg.AdminTokenEnv))
+		}
+	}
 	errLog := slog.NewLogLogger(logger.Handler(), slog.LevelWarn)
 	s.public = &http.Server{
 		Addr:              cfg.Listen,
-		Handler:           gw.Handler(),
+		Handler:           rl,
 		ReadHeaderTimeout: cfg.ReadHeaderTimeout.Std(),
 		ReadTimeout:       cfg.ReadTimeout.Std(),
 		WriteTimeout:      cfg.WriteTimeout.Std(),
@@ -44,26 +52,10 @@ func NewServer(gw *Gateway, cfg config.Server, logger *slog.Logger) *Server {
 		Handler:           s.adminMux(),
 		ReadHeaderTimeout: 5 * time.Second,
 		ReadTimeout:       10 * time.Second,
-		WriteTimeout:      10 * time.Second,
+		WriteTimeout:      30 * time.Second, // a reload may wait on a JWKS fetch
 		ErrorLog:          errLog,
 	}
 	return s
-}
-
-func (s *Server) adminMux() *http.ServeMux {
-	mux := http.NewServeMux()
-	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, _ *http.Request) {
-		w.WriteHeader(http.StatusOK)
-		_, _ = w.Write([]byte("ok\n"))
-	})
-	mux.HandleFunc("GET /readyz", func(w http.ResponseWriter, _ *http.Request) {
-		if s.draining.Load() {
-			http.Error(w, "draining", http.StatusServiceUnavailable)
-			return
-		}
-		_, _ = w.Write([]byte("ready\n"))
-	})
-	return mux
 }
 
 // Run serves until ctx is cancelled, then drains in-flight requests within the
@@ -84,11 +76,12 @@ func (s *Server) Run(ctx context.Context) error {
 
 // Serve is Run with listeners supplied by the caller.
 func (s *Server) Serve(ctx context.Context, pubLn, admLn net.Listener) error {
-	s.gw.Start(ctx)
-	bgCtx, stopBG := context.WithCancel(context.Background())
-	var wg sync.WaitGroup
-	wg.Go(func() { s.gw.RunBackground(bgCtx) })
-	defer func() { stopBG(); wg.Wait() }()
+	s.rl.Start(ctx)
+	defer func() {
+		if err := s.rl.Close(); err != nil {
+			s.logger.Warn("closing gateway", slog.Any("error", err))
+		}
+	}()
 
 	errc := make(chan error, 2)
 	serve := func(srv *http.Server, ln net.Listener, name string) {

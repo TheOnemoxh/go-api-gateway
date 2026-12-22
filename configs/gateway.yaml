@@ -9,6 +9,16 @@ server:
   shutdown_timeout: 15s
   # Networks whose X-Forwarded-For is believed (load balancer, ingress).
   trusted_proxies: ["172.16.0.0/12", "10.0.0.0/8"]
+  # Bearer token for /admin/* on the admin port. Unset or empty disables the admin API;
+  # /healthz, /readyz and /metrics stay available.
+  admin_token_env: GATEWAY_ADMIN_TOKEN
+
+# OpenTelemetry traces over OTLP/HTTP (Jaeger in the demo).
+tracing:
+  enabled: true
+  endpoint: http://jaeger:4318/v1/traces
+  service_name: go-api-gateway
+  sample_ratio: 1.0
 
 auth:
   jwt:

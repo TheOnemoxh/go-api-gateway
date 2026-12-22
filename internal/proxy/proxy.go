@@ -13,12 +13,15 @@ import (
 	"sync"
 	"time"
 
+	"go.opentelemetry.io/otel/codes"
+
 	"github.com/TheOnemoxh/go-api-gateway/internal/balancer"
 	"github.com/TheOnemoxh/go-api-gateway/internal/breaker"
 	"github.com/TheOnemoxh/go-api-gateway/internal/clientip"
 	"github.com/TheOnemoxh/go-api-gateway/internal/middleware"
 	"github.com/TheOnemoxh/go-api-gateway/internal/retry"
 	"github.com/TheOnemoxh/go-api-gateway/internal/router"
+	"github.com/TheOnemoxh/go-api-gateway/internal/telemetry"
 )
 
 // Upstream bundles what the proxy needs to send traffic to one upstream.
@@ -36,7 +39,13 @@ type Handler struct {
 	logger    *slog.Logger
 	rp        *httputil.ReverseProxy
 	stages    map[*router.Route]http.Handler
+	tracer    *telemetry.Tracer
+	observe   AttemptObserver
 }
+
+// AttemptObserver is told about every upstream try: whether it succeeded, whether
+// it was a retry, and how long it took.
+type AttemptObserver func(upstream string, ok, retry bool, took time.Duration)
 
 // Options configures a Handler.
 type Options struct {
@@ -48,11 +57,18 @@ type Options struct {
 	// RouteMiddleware returns the stages (auth, rate limiting, ...) that run for a
 	// route after it matched and before the request is forwarded. It may be nil.
 	RouteMiddleware func(*router.Route) []middleware.Middleware
+	// Tracer creates a client span per try and propagates trace context. Required.
+	Tracer *telemetry.Tracer
+	// OnAttempt may be nil.
+	OnAttempt AttemptObserver
 }
 
 // New returns a proxy handler.
 func New(o Options) *Handler {
-	h := &Handler{router: o.Router, upstreams: o.Upstreams, resolver: o.Resolver, logger: o.Logger}
+	h := &Handler{
+		router: o.Router, upstreams: o.Upstreams, resolver: o.Resolver, logger: o.Logger,
+		tracer: o.Tracer, observe: o.OnAttempt,
+	}
 	tr := o.Transport
 	if tr == nil {
 		tr = NewTransport()
@@ -208,14 +224,22 @@ func (h *Handler) forward(w http.ResponseWriter, r *http.Request, route *router.
 		if rc != nil && rc.PerTryTimeout > 0 {
 			tryCtx, cancelTry = context.WithTimeout(overall, rc.PerTryTimeout.Std())
 		}
+		tryCtx, span := h.tracer.StartAttempt(tryCtx, route.Upstream, target.URL.Host, n)
 		release := target.Acquire()
 		start := time.Now()
 		h.rp.ServeHTTP(w, r.WithContext(context.WithValue(tryCtx, attemptKey{}, a)))
 		took := time.Since(start)
 		release()
 		cancelTry()
+		if !a.ok {
+			span.SetStatus(codes.Error, "upstream try failed")
+		}
+		span.End()
 		if done != nil {
 			done(a.ok, took)
+		}
+		if h.observe != nil {
+			h.observe(route.Upstream, a.ok, n > 1, took)
 		}
 		if !a.retry {
 			return
@@ -250,6 +274,7 @@ func (h *Handler) rewrite(pr *httputil.ProxyRequest) {
 	pr.SetXForwarded()
 	info := middleware.InfoFrom(pr.In.Context())
 	out.Header.Set(middleware.HeaderRequestID, info.RequestID)
+	h.tracer.Inject(pr.In.Context(), out.Header)
 
 	// Identity headers are only ever set by the gateway. Inbound copies are dropped so
 	// a client cannot claim to be someone else, and API keys never reach upstreams.

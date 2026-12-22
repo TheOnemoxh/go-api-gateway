@@ -303,11 +303,11 @@ routes: [{name: all, path_prefix: /, upstream: svc}]
 		t.Fatal(err)
 	}
 	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
-	g, err := New(cfg, logger, Options{})
+	rl, err := NewReloader(cfg, nil, logger, Options{})
 	if err != nil {
 		t.Fatal(err)
 	}
-	srv := NewServer(g, cfg.Server, logger)
+	srv := NewServer(rl, cfg.Server, logger)
 	pubLn, _ := net.Listen("tcp", "127.0.0.1:0")
 	admLn, _ := net.Listen("tcp", "127.0.0.1:0")
 
@@ -351,9 +351,20 @@ routes: [{name: all, path_prefix: /, upstream: svc}]
 func TestServerRunListenError(t *testing.T) {
 	ln, _ := net.Listen("tcp", "127.0.0.1:0")
 	defer ln.Close()
-	cfg := config.Server{Listen: ln.Addr().String(), AdminListen: "127.0.0.1:0"}
+	cfg, err := config.Parse(strings.NewReader(fmt.Sprintf(`
+server: {listen: %q, admin_listen: "127.0.0.1:0"}
+upstreams: [{name: svc, targets: [{url: "http://127.0.0.1:1"}]}]
+routes: [{name: all, path_prefix: /, upstream: svc}]
+`, ln.Addr().String())))
+	if err != nil {
+		t.Fatal(err)
+	}
 	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
-	srv := NewServer(&Gateway{handler: http.NotFoundHandler(), logger: logger}, cfg, logger)
+	rl, err := NewReloader(cfg, nil, logger, Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv := NewServer(rl, cfg.Server, logger)
 	if err := srv.Run(context.Background()); err == nil {
 		t.Fatal("Run on a used port succeeded")
 	}

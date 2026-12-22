@@ -26,6 +26,7 @@ import (
 	"github.com/TheOnemoxh/go-api-gateway/internal/ratelimit"
 	"github.com/TheOnemoxh/go-api-gateway/internal/retry"
 	"github.com/TheOnemoxh/go-api-gateway/internal/router"
+	"github.com/TheOnemoxh/go-api-gateway/internal/telemetry"
 )
 
 // Gateway is a running instance built from one configuration.
@@ -38,6 +39,7 @@ type Gateway struct {
 	handler  http.Handler
 	checkers []*health.Checker
 	keySet   *auth.KeySet
+	metrics  *telemetry.Metrics
 	local    *ratelimit.LocalLimiter
 	redis    *redis.Client
 }
@@ -48,12 +50,21 @@ type Options struct {
 	Clock     balancer.Clock
 	// Redis overrides the client built from rate_limit.redis.
 	Redis *redis.Client
+	// Metrics and Tracer are shared across reloads. Nil values get private defaults.
+	Metrics *telemetry.Metrics
+	Tracer  *telemetry.Tracer
 }
 
 // New builds a gateway from a validated config.
 func New(cfg *config.Config, logger *slog.Logger, opts Options) (*Gateway, error) {
+	if opts.Metrics == nil {
+		opts.Metrics = telemetry.NewMetrics()
+	}
+	if opts.Tracer == nil {
+		opts.Tracer, _ = telemetry.NewTracer(context.Background(), config.Tracing{}, "") // disabled: cannot fail
+	}
 	g := &Gateway{
-		cfg: cfg, logger: logger,
+		cfg: cfg, logger: logger, metrics: opts.Metrics,
 		pools:    make(map[string]*balancer.Pool, len(cfg.Upstreams)),
 		breakers: map[string]*breaker.Breaker{},
 	}
@@ -69,6 +80,7 @@ func New(cfg *config.Config, logger *slog.Logger, opts Options) (*Gateway, error
 				OpenTimeout: cb.OpenTimeout.Std(), HalfOpenProbes: cb.HalfOpenProbes,
 			}, nil, g.logBreaker)
 			g.breakers[u.Name] = up.Breaker
+			opts.Metrics.BreakerState.WithLabelValues(u.Name).Set(0)
 		}
 		upstreams[u.Name] = up
 		if u.HealthCheck != nil {
@@ -78,7 +90,7 @@ func New(cfg *config.Config, logger *slog.Logger, opts Options) (*Gateway, error
 	g.router = router.New(cfg.Routes)
 
 	authn := g.buildAuth()
-	guard, policies, err := g.buildRateLimit(opts.Redis)
+	guard, policies, err := g.buildRateLimit(opts.Redis, opts.Metrics.ObserveRateLimit)
 	if err != nil {
 		return nil, err
 	}
@@ -90,6 +102,8 @@ func New(cfg *config.Config, logger *slog.Logger, opts Options) (*Gateway, error
 		Resolver:  resolver,
 		Logger:    logger,
 		Transport: opts.Transport,
+		Tracer:    opts.Tracer,
+		OnAttempt: opts.Metrics.ObserveAttempt,
 		RouteMiddleware: func(r *router.Route) []middleware.Middleware {
 			mws := []middleware.Middleware{authn.Middleware(r.Auth)}
 			if r.RateLimit != "" {
@@ -98,8 +112,11 @@ func New(cfg *config.Config, logger *slog.Logger, opts Options) (*Gateway, error
 			return mws
 		},
 	})
+	routeOf := func(r *http.Request) string { return middleware.InfoFrom(r.Context()).Route }
 	g.handler = middleware.Chain(p,
 		middleware.RequestInfo(resolver.ClientIP),
+		func(next http.Handler) http.Handler { return opts.Tracer.Middleware(routeOf, next) },
+		func(next http.Handler) http.Handler { return opts.Metrics.Middleware(routeOf, next) },
 		middleware.AccessLog(logger),
 		middleware.Recover(logger),
 	)
@@ -123,7 +140,7 @@ func (g *Gateway) buildAuth() *auth.Authenticator {
 	return auth.NewAuthenticator(jv, keys)
 }
 
-func (g *Gateway) buildRateLimit(override *redis.Client) (*ratelimit.Guard, map[string]ratelimit.Policy, error) {
+func (g *Gateway) buildRateLimit(override *redis.Client, obs ratelimit.Observer) (*ratelimit.Guard, map[string]ratelimit.Policy, error) {
 	policies := make(map[string]ratelimit.Policy, len(g.cfg.RateLimit.Policies))
 	for _, pc := range g.cfg.RateLimit.Policies {
 		policies[pc.Name] = ratelimit.NewPolicy(pc)
@@ -166,10 +183,11 @@ func (g *Gateway) buildRateLimit(override *redis.Client) (*ratelimit.Guard, map[
 		}
 		shared = ratelimit.NewRedisLimiter(g.redis, timeout)
 	}
-	return ratelimit.NewGuard(shared, g.local, g.logger, nil), policies, nil
+	return ratelimit.NewGuard(shared, g.local, g.logger, obs), policies, nil
 }
 
 func (g *Gateway) logBreaker(name string, from, to breaker.State) {
+	g.metrics.SetBreakerState(name, int(to), to.String())
 	level := slog.LevelInfo
 	if to == breaker.Open {
 		level = slog.LevelWarn
@@ -180,6 +198,22 @@ func (g *Gateway) logBreaker(name string, from, to breaker.State) {
 
 // Breakers returns the circuit breakers by upstream name.
 func (g *Gateway) Breakers() map[string]*breaker.Breaker { return g.breakers }
+
+// Config returns the configuration this gateway was built from.
+func (g *Gateway) Config() *config.Config { return g.cfg }
+
+// TargetStates reports every target's health and load, for metrics and the admin API.
+func (g *Gateway) TargetStates() []telemetry.TargetState {
+	var out []telemetry.TargetState
+	for _, u := range g.cfg.Upstreams {
+		for _, t := range g.pools[u.Name].Targets() {
+			out = append(out, telemetry.TargetState{
+				Upstream: u.Name, Target: t.URL.Host, Healthy: t.Healthy(), InFlight: t.InFlight(),
+			})
+		}
+	}
+	return out
+}
 
 // Handler returns the public HTTP handler.
 func (g *Gateway) Handler() http.Handler { return g.handler }
