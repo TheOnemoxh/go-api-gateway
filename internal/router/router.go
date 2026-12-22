@@ -33,6 +33,11 @@ func (r *Route) Rewrite(path string) string {
 		return ensureSlash(strings.TrimPrefix(path, trimSlash(r.PathPrefix)))
 	case r.RewritePrefix != "":
 		rest := strings.TrimPrefix(path, trimSlash(r.PathPrefix))
+		if rest == "" {
+			// Exactly the prefix: keep the configured target as written, so
+			// /auth/token -> /token does not gain a trailing slash.
+			return ensureSlash(r.RewritePrefix)
+		}
 		return trimSlash(r.RewritePrefix) + ensureSlash(rest)
 	default:
 		return path

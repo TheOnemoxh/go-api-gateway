@@ -82,6 +82,8 @@ func TestRewrite(t *testing.T) {
 		{config.Route{PathPrefix: "/api/orders/", StripPrefix: true}, "/api/orders/1", "/1"},
 		{config.Route{PathPrefix: "/api/orders", RewritePrefix: "/v2/orders"}, "/api/orders/1", "/v2/orders/1"},
 		{config.Route{PathPrefix: "/api/orders", RewritePrefix: "/v2/orders/"}, "/api/orders", "/v2/orders/"},
+		{config.Route{PathPrefix: "/auth/token", RewritePrefix: "/token"}, "/auth/token", "/token"},
+		{config.Route{PathPrefix: "/auth/token", RewritePrefix: "/token"}, "/auth/token/", "/token/"},
 		{config.Route{PathPrefix: "/", StripPrefix: true}, "/x", "/x"},
 	}
 	for _, tc := range cases {
