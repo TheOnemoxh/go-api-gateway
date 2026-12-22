@@ -26,6 +26,7 @@ type Target struct {
 
 	passive config.Passive
 	now     Clock
+	pool    *Pool // nil for a standalone target: no ejection cap
 }
 
 // NewTarget returns a target that starts healthy.
@@ -69,11 +70,20 @@ func (t *Target) Acquire() (release func()) {
 func (t *Target) ReportSuccess() { t.consecFails.Store(0) }
 
 // ReportFailure counts a failed request and ejects the target once the configured
-// number of consecutive failures is reached. It returns true when this call ejected it.
+// number of consecutive failures is reached, unless the pool already has as many
+// targets ejected as max_ejection_percent allows. It returns true when this call
+// ejected it.
 func (t *Target) ReportFailure() bool {
 	n := t.consecFails.Add(1)
 	if t.passive.MaxFailures <= 0 || n < int64(t.passive.MaxFailures) {
 		return false
+	}
+	if t.pool != nil {
+		t.pool.ejectMu.Lock()
+		defer t.pool.ejectMu.Unlock()
+		if t.Ejected() || t.pool.ejectedCount() >= t.pool.maxEjected {
+			return false // keep counting; it is reconsidered on the next failure
+		}
 	}
 	t.consecFails.Store(0)
 	t.ejectedUntil.Store(t.now().Add(t.passive.EjectionTime.Std()).UnixNano())
@@ -90,16 +100,36 @@ type Pool struct {
 	current []int // smooth weighted round robin state, guarded by mu
 
 	rr atomic.Uint64 // rotating start for least-conn tie breaks
+
+	ejectMu    sync.Mutex // serialises ejection decisions so the cap holds
+	maxEjected int
 }
 
 // NewPool builds a pool from an upstream config. Targets must have been validated.
 func NewPool(u config.Upstream, now Clock) *Pool {
 	p := &Pool{Name: u.Name, algo: u.Balancer}
 	for _, tc := range u.Targets {
-		p.targets = append(p.targets, NewTarget(tc.Parsed, tc.Weight, u.Passive, now))
+		t := NewTarget(tc.Parsed, tc.Weight, u.Passive, now)
+		t.pool = p
+		p.targets = append(p.targets, t)
 	}
 	p.current = make([]int, len(p.targets))
+	pct := u.Passive.MaxEjectionPercent
+	if pct == 0 {
+		pct = 100 // config not run through defaults (tests): no cap
+	}
+	p.maxEjected = len(p.targets) * pct / 100
 	return p
+}
+
+func (p *Pool) ejectedCount() int {
+	n := 0
+	for _, t := range p.targets {
+		if t.Ejected() {
+			n++
+		}
+	}
+	return n
 }
 
 // Targets returns the pool's targets.

@@ -198,6 +198,9 @@ upstreams: [{name: a, targets: [{url: "http://a"}]}]
 routes: [{name: r, path_prefix: /, upstream: a, timeout: 1s, retries: {attempts: 9, backoff: 1s, max_backoff: 10ms, per_try_timeout: 2s}}]`, "attempts must be between"},
 		{"no routes", `
 upstreams: [{name: a, targets: [{url: "http://a"}]}]`, "at least one route"},
+		{"bad ejection percent", `
+upstreams: [{name: a, targets: [{url: "http://a"}], passive: {max_failures: 3, max_ejection_percent: 150}}]
+routes: [{name: r, path_prefix: /, upstream: a}]`, "max_ejection_percent"},
 		{"tracing without endpoint", `
 tracing: {enabled: true}
 upstreams: [{name: a, targets: [{url: "http://a"}]}]
@@ -323,6 +326,7 @@ func TestShippedConfigsAreValid(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	files = append(files, "../../deploy/k8s/config/gateway.yaml")
 	if len(files) == 0 {
 		t.Skip("no shipped configs")
 	}

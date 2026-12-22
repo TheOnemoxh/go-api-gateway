@@ -28,7 +28,7 @@ jobs:
     runs-on: ubuntu-latest
     services:
       redis:
-        image: redis:7-alpine
+        image: redis:8.12-alpine
         ports: ["6379:6379"]
         options: >-
           --health-cmd "redis-cli ping" --health-interval 5s --health-retries 10
@@ -75,3 +75,76 @@ jobs:
           build-args: VERSION=${{ github.sha }}
           cache-from: type=gha
           cache-to: type=gha,mode=max
+
+  k8s:
+    runs-on: ubuntu-latest
+    needs: [test]
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+      - name: Install kustomize and kubeconform
+        run: |
+          go install sigs.k8s.io/kustomize/kustomize/v5@v5.8.3
+          go install github.com/yannh/kubeconform/cmd/kubeconform@v0.8.0
+          go install sigs.k8s.io/kind@v0.33.0
+      - name: Validate the rendered manifests against the Kubernetes schemas
+        run: kustomize build deploy/k8s | kubeconform -strict -summary
+      - name: Create a kind cluster and load the image
+        run: |
+          kind create cluster --wait 120s
+          docker build -t go-api-gateway:demo .
+          kind load docker-image go-api-gateway:demo
+      - name: Deploy (restricted Pod Security) and wait for rollout
+        run: |
+          kubectl apply -k deploy/k8s
+          for d in redis idp orders users catalog gateway; do
+            kubectl -n gateway-demo rollout status deploy/$d --timeout=180s
+          done
+      - name: Requests through the gateway Service
+        run: |
+          kubectl -n gateway-demo port-forward svc/gateway 8080:80 &
+          timeout 30 bash -c 'until curl -fs localhost:8080/api/catalog/items; do sleep 1; done'
+          test "$(curl -s -o /dev/null -w '%{http_code}' localhost:8080/api/orders/1)" = 401
+          test "$(curl -s -o /dev/null -w '%{http_code}' -H 'X-API-Key: demo-key' localhost:8080/api/users/me)" = 200
+      - name: Cluster state on failure
+        if: failure()
+        run: |
+          kubectl -n gateway-demo get all,events
+          kubectl -n gateway-demo logs deploy/gateway --tail=100
+
+  e2e:
+    runs-on: ubuntu-latest
+    needs: [test]
+    timeout-minutes: 20
+    env:
+      GATEWAY_ADMIN_TOKEN: ci-admin-token
+    steps:
+      - uses: actions/checkout@v7
+      - name: Start the demo stack
+        run: docker compose up -d --build --wait
+      - name: Wait for both gateways
+        run: |
+          for port in 9901 9902; do
+            timeout 60 bash -c "until curl -fs localhost:$port/readyz; do sleep 1; done"
+          done
+          timeout 60 bash -c 'until curl -fs localhost:8080/api/catalog/items; do sleep 1; done'
+      - name: Smoke test (auth, routing, headers, errors)
+        run: docker compose run --rm k6 run -q /scripts/smoke.js
+      - name: Distributed rate limit holds across both instances
+        run: docker compose run --rm k6 run -q /scripts/ratelimit.js
+      - name: Fault injection (retries, ejection, circuit breaker, recovery)
+        run: docker compose run --rm k6 run -q /scripts/chaos.js
+      - name: Hot reload through the admin API
+        run: |
+          curl -fsS -X POST -H "Authorization: Bearer $GATEWAY_ADMIN_TOKEN" localhost:9901/admin/reload
+          curl -fsS localhost:9901/metrics | grep 'gateway_config_reloads_total{result="success"} 1'
+          test "$(curl -s -o /dev/null -w '%{http_code}' -X POST localhost:9901/admin/reload)" = 401
+      - name: Logs on failure
+        if: failure()
+        run: docker compose logs --no-color --tail=200
+      - name: Stop
+        if: always()
+        run: docker compose down -v

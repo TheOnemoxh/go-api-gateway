@@ -1,0 +1,64 @@
+# In-cluster configuration. Each upstream target is a Service: kube-proxy spreads
+# requests over its pods, the gateway adds health checks, breaking and retries.
+server:
+  listen: ":8080"
+  admin_listen: ":9090"
+  shutdown_timeout: 20s
+  admin_token_env: GATEWAY_ADMIN_TOKEN
+  # Add your ingress controller's pod CIDR so X-Forwarded-For is believed from it.
+  trusted_proxies: []
+
+auth:
+  jwt:
+    jwks_url: http://idp:8080/.well-known/jwks.json
+    issuer: https://auth.demo.local
+    audience: go-api-gateway
+    algorithms: [ES256]
+  api_keys:
+    - id: partner-acme
+      sha256: c48a01f49fd0f2cc404bc3cbbc80e91457a3d41bb429a695243de4c61794155c # "demo-key"
+
+rate_limit:
+  redis: { addr: "redis:6379", timeout: 50ms }
+  policies:
+    - { name: standard, requests: 100, period: 1m, burst: 20, key: subject, on_redis_error: local }
+    - { name: anonymous, requests: 30, period: 1m, key: ip, on_redis_error: fail_open }
+
+upstreams:
+  - name: orders
+    targets: [{ url: "http://orders:8081" }]
+    health_check: { path: /healthz, interval: 5s, timeout: 1s }
+    circuit_breaker: { window: 10s, min_requests: 20, failure_ratio: 0.5, open_timeout: 15s }
+    retry_budget: { ratio: 0.2, min_per_second: 3 }
+  - name: users
+    targets: [{ url: "http://users:8081" }]
+    health_check: { path: /healthz, interval: 5s, timeout: 1s }
+    circuit_breaker: { min_requests: 10, open_timeout: 10s }
+  - name: catalog
+    targets: [{ url: "http://catalog:8081" }]
+    health_check: { path: /healthz, interval: 5s, timeout: 1s }
+
+routes:
+  - name: orders-api
+    path_prefix: /api/orders
+    methods: [GET, POST]
+    rewrite_prefix: /orders
+    auth: jwt
+    rate_limit: standard
+    upstream: orders
+    timeout: 5s
+    retries: { attempts: 2, backoff: 25ms, max_backoff: 250ms, per_try_timeout: 2s }
+  - name: users-api
+    path_prefix: /api/users
+    strip_prefix: true
+    auth: any
+    rate_limit: standard
+    upstream: users
+    timeout: 3s
+  - name: catalog-api
+    path_prefix: /api/catalog
+    methods: [GET]
+    strip_prefix: true
+    rate_limit: anonymous
+    upstream: catalog
+    timeout: 2s

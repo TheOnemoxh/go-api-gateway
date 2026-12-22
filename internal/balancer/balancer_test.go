@@ -25,7 +25,7 @@ func (c *fakeClock) Advance(d time.Duration) {
 func pool(t *testing.T, algo string, weights map[string]int, passive config.Passive, clk Clock) *Pool {
 	t.Helper()
 	u := config.Upstream{Name: "svc", Balancer: algo, Passive: passive}
-	for _, host := range []string{"a", "b", "c"} {
+	for _, host := range []string{"a", "b", "c", "d", "only"} {
 		w, ok := weights[host]
 		if !ok {
 			continue
@@ -154,6 +154,34 @@ func TestPassiveEjectionAndRecovery(t *testing.T) {
 	clk.Advance(10 * time.Second)
 	if !a.Healthy() {
 		t.Fatal("target not back after ejection time")
+	}
+}
+
+func TestMaxEjectionPercent(t *testing.T) {
+	clk := &fakeClock{t: time.Unix(1000, 0)}
+	passive := config.Passive{MaxFailures: 1, EjectionTime: config.Duration(10 * time.Second), MaxEjectionPercent: 50}
+	p := pool(t, config.BalancerRoundRobin, map[string]int{"a": 1, "b": 1, "c": 1, "d": 1}, passive, clk.Now)
+	ts := p.Targets()
+	if !ts[0].ReportFailure() || !ts[1].ReportFailure() {
+		t.Fatal("first two failing targets of four should be ejected")
+	}
+	if ts[0].ReportFailure() {
+		t.Fatal("an ejected target was ejected again")
+	}
+	if ts[2].ReportFailure() || ts[2].Ejected() {
+		t.Fatal("ejected a third target of four with max_ejection_percent 50")
+	}
+	if got := sequence(p, 4); strings.Contains(got, "-") || strings.ContainsAny(got, "ab") {
+		t.Fatalf("picks while a and b are ejected = %s", got)
+	}
+	clk.Advance(10 * time.Second)
+	if !ts[2].ReportFailure() {
+		t.Fatal("once the others are back, the next failure should eject")
+	}
+
+	single := pool(t, config.BalancerRoundRobin, map[string]int{"only": 1}, passive, clk.Now)
+	if single.Targets()[0].ReportFailure() {
+		t.Fatal("ejected the only target of an upstream")
 	}
 }
 

@@ -1,0 +1,127 @@
+# Local demo: two gateway instances behind nginx sharing one Redis, five fake
+# services, a demo identity provider, Prometheus, Grafana and Jaeger.
+#
+#   docker compose up -d --build
+#   open http://localhost:3000   (Grafana, dashboard "go-api-gateway")
+#
+# Every port is bound to 127.0.0.1 only.
+
+x-gateway: &gateway
+  build: .
+  image: go-api-gateway:demo
+  restart: unless-stopped
+  command: ["-config", "/etc/gateway/gateway.yaml"]
+  environment:
+    GATEWAY_ADMIN_TOKEN: ${GATEWAY_ADMIN_TOKEN:-demo-admin-token}
+  volumes:
+    # The directory, not the file, so edits followed by SIGHUP are picked up.
+    - ./configs:/etc/gateway:ro
+  depends_on:
+    redis: { condition: service_started }
+    idp: { condition: service_started }
+
+x-mock: &mock
+  image: go-api-gateway:demo
+  pull_policy: never # built by the gateway services
+  restart: unless-stopped
+  entrypoint: ["/mockupstream"]
+
+services:
+  lb:
+    image: nginx:1.31-alpine
+    restart: unless-stopped
+    ports: ["127.0.0.1:8080:8080"]
+    volumes:
+      - ./deploy/compose/nginx.conf:/etc/nginx/nginx.conf:ro
+    networks:
+      default: { ipv4_address: 10.89.0.10 } # the only trusted proxy in configs/gateway.yaml
+    depends_on: [gateway-1, gateway-2]
+
+  gateway-1:
+    <<: *gateway
+    ports: ["127.0.0.1:9901:9090"]
+  gateway-2:
+    <<: *gateway
+    ports: ["127.0.0.1:9902:9090"]
+
+  redis:
+    image: redis:8.12-alpine
+    restart: unless-stopped
+    command: ["redis-server", "--save", "", "--appendonly", "no", "--maxmemory", "64mb", "--maxmemory-policy", "volatile-ttl"]
+
+  idp:
+    image: go-api-gateway:demo
+    pull_policy: never # built by the gateway services
+    restart: unless-stopped
+    entrypoint: ["/demoidp"]
+    ports: ["127.0.0.1:8088:8080"]
+
+  orders-1:
+    <<: *mock
+    command: ["-name", "orders-1"]
+    ports: ["127.0.0.1:9911:9091"]
+  orders-2:
+    <<: *mock
+    command: ["-name", "orders-2"]
+    ports: ["127.0.0.1:9912:9091"]
+  users-1:
+    <<: *mock
+    command: ["-name", "users-1"]
+    ports: ["127.0.0.1:9913:9091"]
+  users-2:
+    <<: *mock
+    command: ["-name", "users-2"]
+    ports: ["127.0.0.1:9914:9091"]
+  catalog-1:
+    <<: *mock
+    command: ["-name", "catalog-1"]
+    ports: ["127.0.0.1:9915:9091"]
+
+  prometheus:
+    image: prom/prometheus:v3.17.0
+    restart: unless-stopped
+    command:
+      - --config.file=/etc/prometheus/prometheus.yml
+      - --storage.tsdb.retention.time=2d
+      - --web.enable-lifecycle
+    ports: ["127.0.0.1:9095:9090"]
+    volumes:
+      - ./deploy/compose/prometheus.yml:/etc/prometheus/prometheus.yml:ro
+
+  grafana:
+    image: grafana/grafana:13.3.3
+    restart: unless-stopped
+    ports: ["127.0.0.1:3000:3000"]
+    environment:
+      GF_SECURITY_ADMIN_PASSWORD: ${GRAFANA_ADMIN_PASSWORD:-admin}
+      GF_AUTH_ANONYMOUS_ENABLED: "true"
+      GF_AUTH_ANONYMOUS_ORG_ROLE: Viewer
+      GF_DASHBOARDS_DEFAULT_HOME_DASHBOARD_PATH: /var/lib/grafana/dashboards/gateway.json
+      GF_ANALYTICS_REPORTING_ENABLED: "false"
+      GF_NEWS_NEWS_FEED_ENABLED: "false"
+    volumes:
+      - ./deploy/compose/grafana/provisioning:/etc/grafana/provisioning:ro
+      - ./deploy/compose/grafana/dashboards:/var/lib/grafana/dashboards:ro
+    depends_on: [prometheus]
+
+  jaeger:
+    image: jaegertracing/jaeger:2.23.0
+    restart: unless-stopped
+    ports: ["127.0.0.1:16686:16686"]
+
+  # Load tests: docker compose run --rm k6 run /scripts/smoke.js
+  k6:
+    image: grafana/k6:2.4.0
+    profiles: [tools]
+    volumes:
+      - ./loadtest:/scripts:ro
+    environment:
+      K6_NO_USAGE_REPORT: "true"
+
+networks:
+  default:
+    name: gateway-demo
+    ipam:
+      config:
+        - subnet: 10.89.0.0/24
+          ip_range: 10.89.0.128/25 # dynamic addresses stay clear of the load balancer's

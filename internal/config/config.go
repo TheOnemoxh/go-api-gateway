@@ -190,6 +190,10 @@ type HealthCheck struct {
 type Passive struct {
 	MaxFailures  int      `yaml:"max_failures"`
 	EjectionTime Duration `yaml:"ejection_time"`
+	// MaxEjectionPercent caps the share of an upstream's targets that may be ejected
+	// at once (default 50). When every target fails, the circuit breaker is the right
+	// tool, not ejecting the whole pool.
+	MaxEjectionPercent int `yaml:"max_ejection_percent"`
 }
 
 // Route maps matching requests to an upstream.
@@ -310,6 +314,9 @@ func (c *Config) applyDefaults() {
 		}
 		if u.Passive.MaxFailures > 0 {
 			setDur(&u.Passive.EjectionTime, 30*time.Second)
+			if u.Passive.MaxEjectionPercent == 0 {
+				u.Passive.MaxEjectionPercent = 50
+			}
 		}
 		if cb := u.CircuitBreaker; cb != nil {
 			setDur(&cb.Window, 10*time.Second)
@@ -470,6 +477,9 @@ func (c *Config) Validate() error {
 		}
 		if u.Passive.MaxFailures < 0 {
 			add("%s: passive.max_failures must not be negative", where)
+		}
+		if u.Passive.MaxEjectionPercent < 0 || u.Passive.MaxEjectionPercent > 100 {
+			add("%s: passive.max_ejection_percent must be between 1 and 100", where)
 		}
 		if cb := u.CircuitBreaker; cb != nil {
 			if cb.Buckets < 1 || cb.Buckets > 100 {
