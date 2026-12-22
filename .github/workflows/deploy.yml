@@ -73,6 +73,8 @@ jobs:
             if curl -fsS "https://gateway.$DOMAIN/api/catalog/items" > /dev/null; then
               test "$(curl -s -o /dev/null -w '%{http_code}' "https://gateway.$DOMAIN/api/orders/1")" = 401
               test "$(curl -s -o /dev/null -w '%{http_code}' -X POST "https://gateway.$DOMAIN/auth/token" -d sub=ci)" = 200
+              curl -fsS --retry 6 --retry-all-errors "https://gateway-grafana.$DOMAIN/api/health"
+              curl -fsS --retry 6 --retry-all-errors -o /dev/null "https://gateway-jaeger.$DOMAIN/"
               echo "Demo is live at https://gateway.$DOMAIN" >> "$GITHUB_STEP_SUMMARY"
               exit 0
             fi
