@@ -1,0 +1,82 @@
+name: Deploy demo
+
+# Ships main to the shared Oracle Cloud VM after CI passes. Orders Platform's Caddy
+# serves it at https://gateway.<ip-with-dashes>.sslip.io. Needs the repository
+# secret DEMO_SSH_KEY (private key of the VM's "ubuntu" user); without it the job
+# skips. The VM's public IP is not secret, so it lives here.
+on:
+  workflow_run:
+    workflows: [CI]
+    branches: [main]
+    types: [completed]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: deploy-demo
+  cancel-in-progress: false
+
+env:
+  DEMO_HOST: "157.137.213.33"
+  DEMO_USER: ubuntu
+  DEMO_DIR: /opt/go-api-gateway
+
+jobs:
+  deploy:
+    # Only CI runs for pushes to main deploy; CI on pull requests must never ship PR code.
+    if: >-
+      github.event_name == 'workflow_dispatch' ||
+      (github.event.workflow_run.conclusion == 'success' &&
+       github.event.workflow_run.event == 'push' &&
+       github.event.workflow_run.head_branch == 'main')
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ github.event.workflow_run.head_sha || github.sha }}
+      - name: Check configuration
+        id: config
+        env:
+          KEY: ${{ secrets.DEMO_SSH_KEY }}
+        run: |
+          if [[ -z "$KEY" ]]; then
+            echo "::notice::DEMO_SSH_KEY is not set; skipping deploy."
+            echo "ready=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "ready=true" >> "$GITHUB_OUTPUT"
+            echo "DOMAIN=$(echo "$DEMO_HOST" | tr . -).sslip.io" >> "$GITHUB_ENV"
+          fi
+      - name: Set up SSH
+        if: steps.config.outputs.ready == 'true'
+        env:
+          KEY: ${{ secrets.DEMO_SSH_KEY }}
+        run: |
+          install -m 700 -d ~/.ssh
+          printf '%s\n' "$KEY" > ~/.ssh/id_ed25519
+          chmod 600 ~/.ssh/id_ed25519
+          ssh-keyscan -t ed25519 "$DEMO_HOST" >> ~/.ssh/known_hosts
+      - name: Copy the code
+        if: steps.config.outputs.ready == 'true'
+        run: |
+          ssh "$DEMO_USER@$DEMO_HOST" "sudo mkdir -p $DEMO_DIR && sudo chown $DEMO_USER: $DEMO_DIR"
+          rsync -az --delete --exclude .git --exclude .env ./ "$DEMO_USER@$DEMO_HOST:$DEMO_DIR/"
+      - name: Build and start
+        if: steps.config.outputs.ready == 'true'
+        run: ssh "$DEMO_USER@$DEMO_HOST" "DOMAIN=$DOMAIN $DEMO_DIR/deploy/oracle/deploy.sh"
+      - name: Smoke test over HTTPS
+        if: steps.config.outputs.ready == 'true'
+        run: |
+          for i in $(seq 1 24); do
+            if curl -fsS "https://gateway.$DOMAIN/api/catalog/items" > /dev/null; then
+              test "$(curl -s -o /dev/null -w '%{http_code}' "https://gateway.$DOMAIN/api/orders/1")" = 401
+              test "$(curl -s -o /dev/null -w '%{http_code}' -X POST "https://gateway.$DOMAIN/auth/token" -d sub=ci)" = 200
+              echo "Demo is live at https://gateway.$DOMAIN" >> "$GITHUB_STEP_SUMMARY"
+              exit 0
+            fi
+            sleep 5
+          done
+          echo "::error::https://gateway.$DOMAIN did not answer; is the Caddy site block deployed?"
+          exit 1

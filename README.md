@@ -21,6 +21,10 @@ An API gateway written from scratch in Go: it sits in front of several HTTP serv
 | Observability | Prometheus metrics (requests, latency histograms, upstream tries, retries, rate limit decisions, breaker state, live target health) and OpenTelemetry traces over OTLP with W3C `traceparent` propagated to upstreams: one server span per request, one client span per upstream try. |
 | Operations | Strict YAML config (unknown keys rejected, every error reported at once), hot reload on `SIGHUP` or `POST /admin/reload` without dropping requests, token-protected admin API, JSON logs with `log/slog`, `/healthz` and `/readyz`, graceful shutdown that drains in-flight requests. See [ADR 0004](docs/adr/0004-hot-reload-by-swapping-immutable-gateways.md). |
 
+## Live demo
+
+**https://gateway.157-137-213-33.sslip.io** runs this stack on a small cloud VM, with a [Grafana dashboard](https://gateway-grafana.157-137-213-33.sslip.io/d/go-api-gateway/go-api-gateway?refresh=5s) and [traces in Jaeger](https://gateway-jaeger.157-137-213-33.sslip.io/search?service=go-api-gateway). A light synthetic load keeps the dashboard moving, and every 30 minutes the fault-injection scenario runs, so the circuit breaker opening and closing shows up there. The landing page has copy-paste `curl` examples; tokens come from `POST /auth/token`. Deployment: [`deploy/oracle`](deploy/oracle) and the `Deploy demo` workflow, which ships `main` after CI passes.
+
 ## Run the demo
 
 Requires Docker with Compose. Everything listens on `127.0.0.1` only.
@@ -44,7 +48,7 @@ make demo-chaos     # k6: fault injection while traffic flows (watch Grafana)
 Try it by hand:
 
 ```bash
-TOKEN=$(curl -s localhost:8088/token -d sub=alice | jq -r .access_token)
+TOKEN=$(curl -s -X POST localhost:8080/auth/token -d sub=alice | jq -r .access_token)
 curl -s localhost:8080/api/orders/42 -H "Authorization: Bearer $TOKEN" | jq   # JWT route
 curl -s localhost:8080/api/users/me -H "X-API-Key: demo-key" | jq            # API key route
 curl -s localhost:8080/api/catalog/items | jq                                # anonymous, 30/min per IP
@@ -219,7 +223,7 @@ make vuln    # govulncheck
 - [x] Milestone 3: circuit breaker, retry budget, mock upstream with fault injection
 - [x] Milestone 4: Prometheus metrics, OpenTelemetry traces, admin API, hot reload
 - [x] Milestone 5: docker-compose demo with Grafana, Jaeger and k6, end-to-end tests in CI, benchmarks, Kubernetes manifests deployed to kind in CI
-- [ ] Milestone 6: public demo on a small VM
+- [x] Milestone 6: public demo on a small VM, deployed from CI
 
 ## License
 
