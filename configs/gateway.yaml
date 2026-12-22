@@ -52,6 +52,11 @@ rate_limit:
       period: 1m
       key: ip
       on_redis_error: fail_open
+    - name: token
+      requests: 10
+      period: 1m
+      key: ip
+      on_redis_error: fail_closed # never hand out unlimited tokens
 
 upstreams:
   - name: orders
@@ -94,6 +99,15 @@ upstreams:
       interval: 5s
       timeout: 1s
 
+  # The demo identity provider, reachable only through the token route below.
+  - name: idp
+    targets:
+      - url: http://idp:8080
+    health_check:
+      path: /healthz
+      interval: 10s
+      timeout: 1s
+
   - name: catalog
     targets:
       - url: http://catalog-1:8081
@@ -133,3 +147,13 @@ routes:
     rate_limit: anonymous
     upstream: catalog
     timeout: 2s
+
+  # Demo only: lets visitors get a JWT through the gateway (POST /auth/token, sub=name).
+  - name: demo-token
+    path_prefix: /auth/token
+    methods: [POST]
+    rewrite_prefix: /token
+    rate_limit: token
+    upstream: idp
+    timeout: 2s
+    max_body_bytes: 1024

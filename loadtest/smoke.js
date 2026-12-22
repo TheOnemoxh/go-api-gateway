@@ -58,6 +58,13 @@ export default function ({ tok }) {
     });
   });
 
+  group('demo token route', () => {
+    const r = http.post(`${BASE}/auth/token`, { sub: 'smoke-via-gateway' });
+    check(r, {
+      'token through the gateway -> 200': (x) => x.status === 200 && String(x.json('access_token')).split('.').length === 3,
+    });
+  });
+
   group('errors', () => {
     const r = http.get(`${BASE}/nowhere`);
     check(r, {

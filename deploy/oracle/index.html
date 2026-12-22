@@ -1,0 +1,74 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>go-api-gateway · live demo</title>
+<style>
+  :root { --bg:#0f1115; --panel:#171a21; --line:#262b35; --text:#e6e8ec; --muted:#9aa3b2; --accent:#7aa2ff; --ok:#5cc58a; }
+  * { box-sizing: border-box; }
+  body { margin:0; background:var(--bg); color:var(--text); font:16px/1.55 system-ui, -apple-system, "Segoe UI", sans-serif; }
+  main { max-width: 860px; margin: 0 auto; padding: 56px 24px 72px; }
+  h1 { font-size: 30px; margin: 0 0 6px; letter-spacing: -0.01em; }
+  h2 { font-size: 18px; margin: 40px 0 12px; }
+  p { color: var(--muted); margin: 0 0 12px; }
+  a { color: var(--accent); }
+  .links { display:flex; gap:12px; flex-wrap:wrap; margin:24px 0 8px; }
+  .links a { display:inline-block; padding:9px 14px; border:1px solid var(--line); border-radius:8px; background:var(--panel); text-decoration:none; color:var(--text); }
+  .links a:hover { border-color: var(--accent); }
+  pre { background:var(--panel); border:1px solid var(--line); border-radius:8px; padding:14px 16px; overflow-x:auto; font:13.5px/1.5 ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; color:#d7dbe3; }
+  .c { color:#6f7a8c; }
+  table { width:100%; border-collapse:collapse; font-size:14.5px; }
+  td, th { text-align:left; padding:8px 10px; border-bottom:1px solid var(--line); vertical-align:top; }
+  th { color:var(--muted); font-weight:500; }
+  code { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 0.92em; }
+  .dot { display:inline-block; width:8px; height:8px; border-radius:50%; background:var(--ok); margin-right:8px; vertical-align:middle; }
+</style>
+</head>
+<body>
+<main>
+  <h1>go-api-gateway</h1>
+  <p><span class="dot"></span>Live demo of an API gateway written from scratch in Go: routing, load balancing, health checks, JWT and API key auth, distributed rate limiting in Redis, circuit breaking, retries with a budget, Prometheus metrics and OpenTelemetry traces.</p>
+  <p>Two gateway instances run behind this page, sharing one Redis, in front of five small fake services.</p>
+
+  <div class="links">
+    <a id="grafana" href="#">Grafana dashboard</a>
+    <a id="jaeger" href="#">Traces in Jaeger</a>
+  </div>
+
+  <h2>Try it</h2>
+<pre><span class="c"># Anonymous route, limited to 30 requests a minute per visitor</span>
+curl -i https://<span class="host">HOST</span>/api/catalog/items
+
+<span class="c"># Get a JWT from the demo identity provider (10 a minute per visitor)</span>
+TOKEN=$(curl -s -X POST https://<span class="host">HOST</span>/auth/token -d sub=alice | jq -r .access_token)
+
+<span class="c"># JWT route: the subject reaches the service as X-Auth-Subject</span>
+curl -s https://<span class="host">HOST</span>/api/orders/42 -H "Authorization: Bearer $TOKEN" | jq
+
+<span class="c"># API key route</span>
+curl -s https://<span class="host">HOST</span>/api/users/me -H "X-API-Key: demo-key" | jq
+
+<span class="c"># Watch the shared rate limit: about 20 of these succeed, the rest get 429 with Retry-After</span>
+for i in $(seq 40); do curl -s -o /dev/null -w "%{http_code} " https://<span class="host">HOST</span>/api/orders/1 -H "Authorization: Bearer $TOKEN"; done</pre>
+
+  <h2>What you will see</h2>
+  <table>
+    <tr><th>Response</th><th>Why</th></tr>
+    <tr><td><code>401</code></td><td>Missing or invalid token or API key</td></tr>
+    <tr><td><code>429</code></td><td>Rate limit reached; the budget is shared by both instances through Redis</td></tr>
+    <tr><td><code>503</code> for a short while</td><td>Every 30 minutes a scripted fault takes down one orders service, then both. Retries and ejection hide the first failure; the circuit breaker answers fast while both are down, then closes again. Watch it on the dashboard.</td></tr>
+  </table>
+
+  <h2>Behind the scenes</h2>
+  <p>Each request carries an <code>X-Request-Id</code> and a W3C <code>traceparent</code> to the service, and shows up as a trace with one span per upstream try. A light synthetic load keeps the dashboard moving.</p>
+</main>
+<script>
+  const host = location.host;
+  const base = host.replace(/^gateway\./, "");
+  document.querySelectorAll(".host").forEach(el => el.textContent = host);
+  document.getElementById("grafana").href = "https://gateway-grafana." + base + "/d/go-api-gateway/go-api-gateway?refresh=5s";
+  document.getElementById("jaeger").href = "https://gateway-jaeger." + base + "/search?service=go-api-gateway";
+</script>
+</body>
+</html>

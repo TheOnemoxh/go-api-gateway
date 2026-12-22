@@ -1,0 +1,75 @@
+# Public demo on the shared Oracle Cloud VM:
+#   docker compose -p go-api-gateway -f docker-compose.yml -f deploy/oracle/compose.demo.yml up -d --build
+# Orders Platform's Caddy terminates HTTPS and proxies three hostnames to host ports
+# that the cloud firewall keeps closed to the internet:
+#   gateway.<domain>          -> 8095 (nginx in front of both gateways, plus a landing page)
+#   gateway-grafana.<domain>  -> 8096 (anonymous read-only dashboard)
+#   gateway-jaeger.<domain>   -> 8097 (trace UI)
+# Admin APIs, Prometheus, the IdP and the fault APIs get no host port at all.
+# Secrets (GATEWAY_ADMIN_TOKEN, GRAFANA_ADMIN_PASSWORD) come from .env, which
+# deploy.sh creates on the VM on first deploy.
+x-ops: &ops
+  restart: unless-stopped
+  logging:
+    driver: json-file
+    options: { max-size: "10m", max-file: "3" }
+
+services:
+  lb:
+    <<: *ops
+    mem_limit: 64m
+    ports: !override ["8095:8080"]
+    volumes: !override
+      - ./deploy/oracle/nginx.conf:/etc/nginx/nginx.conf:ro
+      - ./deploy/oracle/index.html:/usr/share/nginx/html/index.html:ro
+  gateway-1:
+    <<: *ops
+    mem_limit: 256m
+    ports: !reset []
+  gateway-2:
+    <<: *ops
+    mem_limit: 256m
+    ports: !reset []
+  redis: { <<: *ops, mem_limit: 128m }
+  idp: { <<: *ops, mem_limit: 64m, ports: !reset [] }
+  orders-1: { <<: *ops, mem_limit: 64m, ports: !reset [] }
+  orders-2: { <<: *ops, mem_limit: 64m, ports: !reset [] }
+  users-1: { <<: *ops, mem_limit: 64m, ports: !reset [] }
+  users-2: { <<: *ops, mem_limit: 64m, ports: !reset [] }
+  catalog-1: { <<: *ops, mem_limit: 64m, ports: !reset [] }
+  prometheus:
+    <<: *ops
+    mem_limit: 512m
+    ports: !reset []
+  grafana:
+    <<: *ops
+    mem_limit: 256m
+    ports: !override ["8096:3000"]
+    environment:
+      GF_SERVER_ROOT_URL: https://gateway-grafana.${DOMAIN:?set DOMAIN}/
+      GF_USERS_ALLOW_SIGN_UP: "false"
+  jaeger:
+    <<: *ops
+    mem_limit: 512m
+    ports: !override ["8097:16686"]
+
+  # Keeps the dashboard alive: light steady traffic, and every 30 minutes the
+  # fault-injection scenario (one service fails, then both, then recovery).
+  traffic:
+    <<: *ops
+    image: grafana/k6:2.4.0
+    mem_limit: 256m
+    entrypoint: ["sh", "-c"]
+    command:
+      - |
+        while true; do
+          k6 run -q --summary-mode=disabled -e RATE=8 -e DURATION=30m /scripts/load.js > /dev/null 2>&1 &
+          sleep 60
+          k6 run -q --summary-mode=disabled /scripts/chaos.js > /dev/null 2>&1
+          wait
+        done
+    volumes:
+      - ./loadtest:/scripts:ro
+    environment:
+      K6_NO_USAGE_REPORT: "true"
+    depends_on: [lb]
