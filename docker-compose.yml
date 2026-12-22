@@ -102,6 +102,12 @@ services:
     volumes:
       - ./deploy/compose/grafana/provisioning:/etc/grafana/provisioning:ro
       - ./deploy/compose/grafana/dashboards:/var/lib/grafana/dashboards:ro
+    healthcheck:
+      test: ["CMD-SHELL", "curl -fsS http://localhost:3000/api/health > /dev/null"]
+      interval: 5s
+      timeout: 3s
+      retries: 12
+      start_period: 90s
     depends_on: [prometheus]
 
   jaeger:
