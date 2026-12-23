@@ -38,6 +38,7 @@ Corrections from an external review of the code.
 - `X-Forwarded-Proto` and `-Host` from a trusted proxy were overwritten; trace headers from untrusted clients were believed.
 - IPv6 clients could dodge per-IP limits by changing address inside their /64.
 - The in-memory limiter could grow without bound.
+- The demo answered 502 after a deploy that gave the gateway containers new addresses.
 
 ## 2026-12-22
 
