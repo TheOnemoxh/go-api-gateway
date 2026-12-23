@@ -47,9 +47,9 @@ func TestTokensVerifyAgainstGatewayAuth(t *testing.T) {
 		Issuer: "https://auth.demo.local", Audience: "go-api-gateway",
 		Algorithms: []string{"ES256"}, Leeway: config.Duration(time.Second),
 	}, ks)
-	sub, err := v.Verify(context.Background(), body.AccessToken)
-	if err != nil || sub != "alice" {
-		t.Fatalf("Verify = %q, %v", sub, err)
+	id, err := v.Verify(context.Background(), body.AccessToken)
+	if err != nil || id.Subject != "alice" {
+		t.Fatalf("Verify = %+v, %v", id, err)
 	}
 }
 

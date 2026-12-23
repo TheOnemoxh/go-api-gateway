@@ -16,6 +16,14 @@ import (
 // HeaderRequestID is the header used to propagate request IDs.
 const HeaderRequestID = "X-Request-ID"
 
+// Credential and identity headers. They live here because auth reads or sets them and
+// the proxy must strip every client-supplied copy.
+const (
+	HeaderAPIKey     = "X-API-Key" //nolint:gosec // a header name, not a credential
+	HeaderSubject    = "X-Auth-Subject"
+	HeaderAuthMethod = "X-Auth-Method"
+)
+
 // Info carries request facts that inner layers fill in and the access log reports.
 type Info struct {
 	RequestID string
@@ -95,34 +103,40 @@ func newRequestID() string {
 	return hex.EncodeToString(b[:])
 }
 
-// AccessLog writes one structured log line per request.
+// AccessLog writes one structured log line per request, including requests whose
+// connection broke mid-response (net/http signals those with a panic).
 func AccessLog(logger *slog.Logger) Middleware {
 	return func(next http.Handler) http.Handler {
 		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			start := time.Now()
 			rec := NewRecorder(w)
+			aborted := true
+			defer func() {
+				info := InfoFrom(r.Context())
+				level := slog.LevelInfo
+				if rec.Status() >= 500 || aborted {
+					level = slog.LevelWarn
+				}
+				logger.LogAttrs(r.Context(), level, "request",
+					slog.String("request_id", info.RequestID),
+					slog.String("method", r.Method),
+					slog.String("path", r.URL.Path),
+					slog.Int("status", rec.Status()),
+					slog.Int64("bytes", rec.Bytes()),
+					slog.Duration("duration", time.Since(start)),
+					slog.String("client_ip", info.ClientIP.String()),
+					slog.String("route", info.Route),
+					slog.String("upstream", info.Upstream),
+					slog.String("target", info.Target),
+					slog.Int("attempts", info.Attempts),
+					slog.String("subject", info.Subject),
+					slog.Bool("rate_limited", info.RateLimited),
+					slog.Bool("circuit_open", info.CircuitOpen),
+					slog.Bool("aborted", aborted),
+				)
+			}()
 			next.ServeHTTP(rec, r)
-			info := InfoFrom(r.Context())
-			level := slog.LevelInfo
-			if rec.Status() >= 500 {
-				level = slog.LevelWarn
-			}
-			logger.LogAttrs(r.Context(), level, "request",
-				slog.String("request_id", info.RequestID),
-				slog.String("method", r.Method),
-				slog.String("path", r.URL.Path),
-				slog.Int("status", rec.Status()),
-				slog.Int64("bytes", rec.Bytes()),
-				slog.Duration("duration", time.Since(start)),
-				slog.String("client_ip", info.ClientIP.String()),
-				slog.String("route", info.Route),
-				slog.String("upstream", info.Upstream),
-				slog.String("target", info.Target),
-				slog.Int("attempts", info.Attempts),
-				slog.String("subject", info.Subject),
-				slog.Bool("rate_limited", info.RateLimited),
-				slog.Bool("circuit_open", info.CircuitOpen),
-			)
+			aborted = false
 		})
 	}
 }
@@ -153,10 +167,16 @@ func WriteError(w http.ResponseWriter, r *http.Request, status int, msg string) 
 	w.Header().Set("Content-Type", "application/json")
 	w.Header().Set("X-Content-Type-Options", "nosniff")
 	w.WriteHeader(status)
-	_ = json.NewEncoder(w).Encode(struct {
+	_, _ = w.Write(ErrorBody(r.Context(), msg))
+}
+
+// ErrorBody returns the gateway's JSON error document.
+func ErrorBody(ctx context.Context, msg string) []byte {
+	b, _ := json.Marshal(struct { // two strings: cannot fail
 		Error     string `json:"error"`
 		RequestID string `json:"request_id,omitempty"`
-	}{msg, InfoFrom(r.Context()).RequestID})
+	}{msg, InfoFrom(ctx).RequestID})
+	return append(b, '\n')
 }
 
 // Recorder captures the status code and body size written through it.
@@ -166,8 +186,14 @@ type Recorder struct {
 	bytes  int64
 }
 
-// NewRecorder wraps w.
-func NewRecorder(w http.ResponseWriter) *Recorder { return &Recorder{ResponseWriter: w} }
+// NewRecorder wraps w, or returns it when it already is a Recorder, so the tracing,
+// metrics and logging layers share one.
+func NewRecorder(w http.ResponseWriter) *Recorder {
+	if r, ok := w.(*Recorder); ok {
+		return r
+	}
+	return &Recorder{ResponseWriter: w}
+}
 
 // WriteHeader records the status code.
 func (r *Recorder) WriteHeader(code int) {

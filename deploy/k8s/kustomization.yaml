@@ -1,5 +1,6 @@
 # Example deployment: two gateway replicas, Redis and the demo services.
-#   kind create cluster && kind load docker-image go-api-gateway:demo
+#   docker build -t go-api-gateway:demo . && docker build --target demo -t go-api-gateway-demo:demo .
+#   kind create cluster && kind load docker-image go-api-gateway:demo go-api-gateway-demo:demo
 #   kubectl apply -k deploy/k8s
 apiVersion: kustomize.config.k8s.io/v1beta1
 kind: Kustomization
@@ -21,4 +22,7 @@ secretGenerator:
 images:
   - name: go-api-gateway
     newName: go-api-gateway
+    newTag: demo
+  - name: go-api-gateway-demo
+    newName: go-api-gateway-demo
     newTag: demo

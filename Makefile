@@ -2,6 +2,7 @@ GO        ?= go
 VERSION   ?= $(shell git describe --tags --always --dirty 2>/dev/null || echo dev)
 LDFLAGS   := -s -w -X main.version=$(VERSION)
 IMAGE     ?= go-api-gateway
+FUZZTIME  ?= 30s
 
 .PHONY: build run test race cover fuzz bench lint vuln docker tidy demo-up demo-down demo-smoke demo-ratelimit demo-load demo-chaos
 
@@ -17,12 +18,15 @@ test: ## Unit and integration tests
 race: ## Tests with the race detector
 	$(GO) test -race -count=1 ./...
 
-cover: ## Coverage across all internal packages
-	$(GO) test -race -count=1 -coverpkg=./internal/... -coverprofile=coverage.out ./...
+cover: ## Coverage across all internal packages and the gateway command
+	$(GO) test -race -count=1 -coverpkg=./internal/...,./cmd/gateway -coverprofile=coverage.out ./...
 	$(GO) tool cover -func=coverage.out | tail -1
 
-fuzz: ## Short fuzzing pass on the route matcher
-	$(GO) test -run='^$$' -fuzz=FuzzMatch -fuzztime=30s ./internal/router
+fuzz: ## Short fuzzing pass on every parser of untrusted input (FUZZTIME=30s)
+	$(GO) test -run='^$$' -fuzz='^FuzzMatch$$' -fuzztime=$(FUZZTIME) ./internal/router
+	$(GO) test -run='^$$' -fuzz='^FuzzParse$$' -fuzztime=$(FUZZTIME) ./internal/config
+	$(GO) test -run='^$$' -fuzz='^FuzzParseJWKS$$' -fuzztime=$(FUZZTIME) ./internal/auth
+	$(GO) test -run='^$$' -fuzz='^FuzzClientIP$$' -fuzztime=$(FUZZTIME) ./internal/clientip
 
 bench: ## Benchmarks (set REDIS_ADDR to include the Redis limiter)
 	$(GO) test -run='^$$' -bench=. -benchmem ./...
@@ -34,7 +38,7 @@ vuln: ## Known-vulnerability scan
 	govulncheck ./...
 
 docker: ## Build the container image
-	docker build --build-arg VERSION=$(VERSION) -t $(IMAGE):$(VERSION) .
+	docker build --build-arg VERSION=$(VERSION) --build-arg REVISION=$(shell git rev-parse HEAD) -t $(IMAGE):$(VERSION) .
 
 tidy:
 	$(GO) mod tidy

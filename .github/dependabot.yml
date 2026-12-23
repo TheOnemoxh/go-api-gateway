@@ -1,0 +1,17 @@
+version: 2
+updates:
+  - package-ecosystem: gomod
+    directory: /
+    schedule: { interval: weekly }
+    groups:
+      go: { patterns: ["*"] }
+  - package-ecosystem: github-actions # keeps the pinned commit SHAs current
+    directory: /
+    schedule: { interval: weekly }
+    groups:
+      actions: { patterns: ["*"] }
+  - package-ecosystem: docker # and the pinned image digests
+    directory: /
+    schedule: { interval: weekly }
+    groups:
+      images: { patterns: ["*"] }

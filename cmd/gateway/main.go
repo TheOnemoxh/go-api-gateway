@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"net/http"
 	"os"
 	"os/signal"
 	"strings"
@@ -25,26 +26,39 @@ import (
 var version = "dev"
 
 func main() {
-	if err := run(); err != nil {
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+	if err := run(ctx, os.Args[1:], os.Stdin, os.Stdout); err != nil {
 		fmt.Fprintln(os.Stderr, "gateway:", err)
-		os.Exit(1)
+		os.Exit(1) //nolint:gocritic // skipping stop is harmless when the process ends
 	}
 }
 
-func run() error {
-	configPath := flag.String("config", "configs/gateway.yaml", "path to the YAML configuration")
-	logLevel := flag.String("log-level", "info", "debug, info, warn or error")
-	validate := flag.Bool("validate", false, "validate the configuration and exit")
-	showVersion := flag.Bool("version", false, "print the version and exit")
-	hashKey := flag.Bool("hash-api-key", false, "read an API key from stdin and print the sha256 to put in the config")
-	flag.Parse()
+// run is the whole program with its inputs passed in, so tests can drive it.
+func run(ctx context.Context, args []string, stdin io.Reader, stdout io.Writer) error {
+	flags := flag.NewFlagSet("gateway", flag.ContinueOnError)
+	configPath := flags.String("config", "configs/gateway.yaml", "path to the YAML configuration")
+	logLevel := flags.String("log-level", "info", "debug, info, warn or error")
+	validate := flags.Bool("validate", false, "validate the configuration and exit")
+	showVersion := flags.Bool("version", false, "print the version and exit")
+	hashKey := flags.Bool("hash-api-key", false, "read an API key from stdin and print the sha256 to put in the config")
+	healthURL := flags.String("healthcheck", "", "GET this URL and exit 0 if it answers 200 (for container health checks)")
+	if err := flags.Parse(args); err != nil {
+		if errors.Is(err, flag.ErrHelp) {
+			return nil
+		}
+		return err
+	}
 
+	if *healthURL != "" {
+		return checkHealth(ctx, *healthURL)
+	}
 	if *showVersion {
-		fmt.Println(version)
+		fmt.Fprintln(stdout, version)
 		return nil
 	}
 	if *hashKey {
-		line, err := bufio.NewReader(os.Stdin).ReadString('\n')
+		line, err := bufio.NewReader(stdin).ReadString('\n')
 		if err != nil && !errors.Is(err, io.EOF) {
 			return err
 		}
@@ -52,7 +66,7 @@ func run() error {
 		if key == "" {
 			return errors.New("no API key on stdin")
 		}
-		fmt.Println(auth.HashKey(key))
+		fmt.Fprintln(stdout, auth.HashKey(key))
 		return nil
 	}
 
@@ -60,19 +74,16 @@ func run() error {
 	if err := level.UnmarshalText([]byte(*logLevel)); err != nil {
 		return fmt.Errorf("invalid -log-level: %w", err)
 	}
-	logger := slog.New(slog.NewJSONHandler(os.Stdout, &slog.HandlerOptions{Level: level}))
+	logger := slog.New(slog.NewJSONHandler(stdout, &slog.HandlerOptions{Level: level}))
 
 	cfg, err := config.Load(*configPath)
 	if err != nil {
 		return err
 	}
 	if *validate {
-		fmt.Println("configuration is valid")
+		fmt.Fprintln(stdout, "configuration is valid")
 		return nil
 	}
-
-	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
-	defer stop()
 
 	tracer, err := telemetry.NewTracer(ctx, cfg.Tracing, version)
 	if err != nil {
@@ -100,6 +111,25 @@ func run() error {
 	}
 	go reloadOnSIGHUP(ctx, rl, logger)
 	return gateway.NewServer(rl, cfg.Server, logger).Run(ctx)
+}
+
+// checkHealth lets the image probe itself: distroless has no shell or curl.
+func checkHealth(ctx context.Context, url string) error {
+	ctx, cancel := context.WithTimeout(ctx, 2*time.Second)
+	defer cancel()
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
+	if err != nil {
+		return err
+	}
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		return err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return fmt.Errorf("unhealthy: %s", resp.Status)
+	}
+	return nil
 }
 
 // reloadOnSIGHUP reloads the configuration file each time the process gets SIGHUP.

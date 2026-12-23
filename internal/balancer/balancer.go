@@ -122,6 +122,28 @@ func NewPool(u config.Upstream, now Clock) *Pool {
 	return p
 }
 
+// Inherit copies what prev learned about targets both pools share, so a config
+// reload does not send traffic back to a target already known to be down. Active
+// health is only copied when this pool has a checker that can later revise it.
+func (p *Pool) Inherit(prev *Pool, activeChecks bool) {
+	known := make(map[string]*Target, len(prev.targets))
+	for _, t := range prev.targets {
+		known[t.URL.String()] = t
+	}
+	for _, t := range p.targets {
+		old := known[t.URL.String()]
+		if old == nil {
+			continue
+		}
+		if activeChecks {
+			t.activeHealthy.Store(old.ActiveHealthy())
+		}
+		if t.passive.MaxFailures > 0 && old.Ejected() && p.ejectedCount() < p.maxEjected {
+			t.ejectedUntil.Store(old.ejectedUntil.Load())
+		}
+	}
+}
+
 func (p *Pool) ejectedCount() int {
 	n := 0
 	for _, t := range p.targets {

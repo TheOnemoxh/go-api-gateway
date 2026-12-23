@@ -21,8 +21,8 @@ x-gateway: &gateway
     idp: { condition: service_started }
 
 x-mock: &mock
-  image: go-api-gateway:demo
-  pull_policy: never # built by the gateway services
+  image: go-api-gateway-demo:demo
+  pull_policy: never # built by the idp service
   restart: unless-stopped
   entrypoint: ["/mockupstream"]
 
@@ -50,8 +50,8 @@ services:
     command: ["redis-server", "--save", "", "--appendonly", "no", "--maxmemory", "64mb", "--maxmemory-policy", "volatile-ttl"]
 
   idp:
-    image: go-api-gateway:demo
-    pull_policy: never # built by the gateway services
+    build: { context: ., target: demo }
+    image: go-api-gateway-demo:demo
     restart: unless-stopped
     entrypoint: ["/demoidp"]
     ports: ["127.0.0.1:8088:8080"]
@@ -87,6 +87,7 @@ services:
     ports: ["127.0.0.1:9095:9090"]
     volumes:
       - ./deploy/compose/prometheus.yml:/etc/prometheus/prometheus.yml:ro
+      - ./deploy/compose/alerts.yml:/etc/prometheus/alerts.yml:ro
 
   grafana:
     image: grafana/grafana:13.3.3

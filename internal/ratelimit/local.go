@@ -3,11 +3,17 @@ package ratelimit
 import (
 	"context"
 	"hash/maphash"
+	"math"
 	"sync"
 	"time"
 )
 
-const shardCount = 32
+const (
+	shardCount = 32
+	// maxKeysPerShard bounds memory at about half a million clients in total.
+	maxKeysPerShard = 16384
+	evictionSample  = 8
+)
 
 // LocalLimiter is an in-memory GCRA limiter. Each gateway instance has its own, so a
 // client may get up to N times its budget across N instances; it is meant as a
@@ -43,9 +49,27 @@ func (l *LocalLimiter) Allow(_ context.Context, key string, p Policy) (Result, e
 	defer s.mu.Unlock()
 	res, tat := gcra(now, s.tats[key], p)
 	if res.Allowed {
+		if _, known := s.tats[key]; !known && len(s.tats) >= maxKeysPerShard {
+			s.evictLocked()
+		}
 		s.tats[key] = tat
 	}
 	return res, nil
+}
+
+// evictLocked makes room for one key. Of a few keys (map order is random) it drops
+// the one with the least debt, so clients being limited are the last to be forgotten.
+func (s *shard) evictLocked() {
+	victim, lowest, seen := "", int64(math.MaxInt64), 0
+	for k, tat := range s.tats {
+		if tat < lowest {
+			victim, lowest = k, tat
+		}
+		if seen++; seen == evictionSample {
+			break
+		}
+	}
+	delete(s.tats, victim)
 }
 
 // Sweep deletes keys whose TAT is in the past: they hold no state GCRA needs.

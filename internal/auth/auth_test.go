@@ -1,6 +1,7 @@
 package auth
 
 import (
+	"bytes"
 	"context"
 	"crypto"
 	"crypto/ecdsa"
@@ -18,6 +19,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -160,9 +162,9 @@ func TestJWTVerify(t *testing.T) {
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			sub, err := v.Verify(ctx, tc.token)
-			if tc.ok && (err != nil || sub != "user-42") {
-				t.Fatalf("want valid, got sub=%q err=%v", sub, err)
+			id, err := v.Verify(ctx, tc.token)
+			if tc.ok && (err != nil || id.Subject != "user-42") {
+				t.Fatalf("want valid, got %+v err=%v", id, err)
 			}
 			if !tc.ok && err == nil {
 				t.Fatal("invalid token accepted")
@@ -266,6 +268,10 @@ func TestParseJWKSRejectsBadKeys(t *testing.T) {
 		"bad okp":         `{"keys":[{"kty":"OKP","kid":"a","crv":"X25519","x":"AA"}]}`,
 		"short ed25519":   `{"keys":[{"kty":"OKP","kid":"a","crv":"Ed25519","x":"AAAA"}]}`,
 		"symmetric":       `{"keys":[{"kty":"oct","kid":"a","k":"c2VjcmV0"}]}`,
+		"exponent one":    `{"keys":[{"kty":"RSA","kid":"a","n":"` + enc(testKeys.rsa.N.Bytes()) + `","e":"AQ"}]}`,
+		"even exponent":   `{"keys":[{"kty":"RSA","kid":"a","n":"` + enc(testKeys.rsa.N.Bytes()) + `","e":"BA"}]}`,
+		"huge modulus":    `{"keys":[{"kty":"RSA","kid":"a","n":"` + enc(bytes.Repeat([]byte{0xff}, 1025)) + `","e":"AQAB"}]}`,
+		"too many keys":   `{"keys":[` + strings.Repeat(`{"use":"enc"},`, 40) + `{"use":"enc"}]}`,
 		"huge exponent":   `{"keys":[{"kty":"RSA","kid":"a","n":"` + enc(testKeys.rsa.N.Bytes()) + `","e":"` + enc(make([]byte, 9)) + `"}]}`,
 		"bad ec x b64":    `{"keys":[{"kty":"EC","kid":"a","crv":"P-256","x":"***","y":"AA"}]}`,
 		"bad rsa e b64":   `{"keys":[{"kty":"RSA","kid":"a","n":"` + enc(testKeys.rsa.N.Bytes()) + `","e":"***"}]}`,
@@ -283,8 +289,8 @@ func TestAPIKeys(t *testing.T) {
 		{ID: "acme", SHA256: HashKey("acme-secret")},
 		{ID: "globex", SHA256: HashKey("globex-secret")},
 	})
-	if id, err := s.Verify("globex-secret"); err != nil || id != "globex" {
-		t.Fatalf("Verify = %q, %v", id, err)
+	if id, err := s.Verify("globex-secret"); err != nil || id.Subject != "globex" {
+		t.Fatalf("Verify = %+v, %v", id, err)
 	}
 	for _, bad := range []string{"", "acme", "acme-secret ", HashKey("acme-secret")} {
 		if _, err := s.Verify(bad); err == nil {
@@ -295,7 +301,7 @@ func TestAPIKeys(t *testing.T) {
 
 func TestMiddleware(t *testing.T) {
 	ks := fileKeySet(t)
-	a := NewAuthenticator(verifier(t, ks), NewAPIKeys([]config.APIKey{{ID: "acme", SHA256: HashKey("k1")}}))
+	a := NewAuthenticator(verifier(t, ks), NewAPIKeys([]config.APIKey{{ID: "acme", SHA256: HashKey("k1")}}), discard(), nil)
 	token := sign(t, jwt.SigningMethodRS256, "rsa-1", testKeys.rsa, claims(nil))
 
 	var gotSubject, gotMethod string
@@ -331,11 +337,11 @@ func TestMiddleware(t *testing.T) {
 				req.Header.Set("Authorization", tc.authz)
 			}
 			if tc.key != "" {
-				req.Header.Set(HeaderAPIKey, tc.key)
+				req.Header.Set(middleware.HeaderAPIKey, tc.key)
 			}
 			req = req.WithContext(middleware.WithInfo(req.Context(), &middleware.Info{RequestID: "r1"}))
 			rec := httptest.NewRecorder()
-			a.Middleware(tc.mode)(next).ServeHTTP(rec, req)
+			a.Middleware(config.Route{Name: "r", Auth: tc.mode})(next).ServeHTTP(rec, req)
 			if rec.Code != tc.status {
 				t.Fatalf("status = %d, want %d (%s)", rec.Code, tc.status, rec.Body)
 			}
@@ -353,4 +359,145 @@ func TestMiddleware(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestUnknownKidBurstMakesOneFetch(t *testing.T) {
+	var hits atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		hits.Add(1)
+		time.Sleep(20 * time.Millisecond) // long enough for every caller to queue up
+		_, _ = w.Write(jwksJSON(t))
+	}))
+	defer srv.Close()
+	ks := NewRemoteKeySet(srv.URL, nil, discard())
+
+	// The caller that starts the fetch may hang up; the others still need the result.
+	gone, cancel := context.WithCancel(context.Background())
+	cancel()
+	if _, err := ks.Lookup(gone, "rsa-1"); err != nil {
+		t.Fatalf("shared fetch died with its first caller: %v", err)
+	}
+	ks.mu.Lock()
+	ks.lastAttempt = time.Time{} // as if a minute had passed
+	ks.mu.Unlock()
+	hits.Store(0)
+
+	var wg sync.WaitGroup
+	for range 50 {
+		wg.Go(func() { _, _ = ks.Lookup(context.Background(), "forged") })
+	}
+	wg.Wait()
+	if hits.Load() != 1 {
+		t.Fatalf("50 concurrent unknown kids caused %d fetches, want 1", hits.Load())
+	}
+}
+
+func TestKeysWithoutOrWithRepeatedKid(t *testing.T) {
+	other := mustEC(t)
+	ec := func(kid string, k *ecdsa.PrivateKey) map[string]any {
+		raw, err := k.PublicKey.Bytes()
+		if err != nil {
+			t.Fatal(err)
+		}
+		return map[string]any{"kty": "EC", "crv": "P-256", "kid": kid, "x": enc(raw[1:33]), "y": enc(raw[33:])}
+	}
+	for _, kid := range []string{"", "same"} {
+		doc, _ := json.Marshal(map[string]any{"keys": []any{ec(kid, testKeys.ec), ec(kid, other)}})
+		ks := newKeySet(func(context.Context) ([]byte, error) { return doc, nil }, discard())
+		loaded := 0
+		ks.OnLoad = func(n int) { loaded = n }
+		if err := ks.Refresh(context.Background()); err != nil {
+			t.Fatal(err)
+		}
+		if loaded != 2 {
+			t.Fatalf("kid %q: loaded %d keys, want 2", kid, loaded)
+		}
+		for i, k := range []*ecdsa.PrivateKey{testKeys.ec, other} {
+			if _, err := verifier(t, ks).Verify(context.Background(), sign(t, jwt.SigningMethodES256, kid, k, claims(nil))); err != nil {
+				t.Errorf("kid %q, key %d: %v", kid, i, err)
+			}
+		}
+	}
+}
+
+func TestRequiredScopesAndRoles(t *testing.T) {
+	var reasons []string
+	a := NewAuthenticator(verifier(t, fileKeySet(t)), NewAPIKeys([]config.APIKey{
+		{ID: "reader", SHA256: HashKey("r"), Scopes: []string{"orders:read"}},
+		{ID: "admin", SHA256: HashKey("a"), Scopes: []string{"orders:read", "orders:write"}, Roles: []string{"admin"}},
+	}), discard(), func(route, reason string) { reasons = append(reasons, route+":"+reason) })
+	token := func(extra map[string]any) string {
+		return sign(t, jwt.SigningMethodRS256, "rsa-1", testKeys.rsa, claims(func(c jwt.MapClaims) {
+			for k, v := range extra {
+				c[k] = v
+			}
+		}))
+	}
+	need := config.Require{Scopes: []string{"orders:read", "orders:write"}, Roles: []string{"admin", "ops"}}
+	cases := []struct {
+		name, bearer, key string
+		want              int
+	}{
+		{"scope string", token(map[string]any{"scope": "orders:read orders:write", "roles": []string{"ops"}}), "", 204},
+		{"scp list", token(map[string]any{"scp": []string{"orders:read", "orders:write"}, "roles": []string{"admin"}}), "", 204},
+		{"one scope missing", token(map[string]any{"scope": "orders:read", "roles": []string{"admin"}}), "", 403},
+		{"role missing", token(map[string]any{"scope": "orders:read orders:write"}), "", 403},
+		{"scope prefix is not a match", token(map[string]any{"scope": "orders:read orders:write2", "roles": []string{"ops"}}), "", 403},
+		{"api key without rights", "", "r", 403},
+		{"api key with rights", "", "a", 204},
+	}
+	h := a.Middleware(config.Route{Name: "orders", Auth: config.AuthAny, Require: need})(http.HandlerFunc(
+		func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusNoContent) }))
+	for _, tc := range cases {
+		req := httptest.NewRequest(http.MethodGet, "/", nil)
+		if tc.bearer != "" {
+			req.Header.Set("Authorization", "Bearer "+tc.bearer)
+		}
+		if tc.key != "" {
+			req.Header.Set(middleware.HeaderAPIKey, tc.key)
+		}
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		if rec.Code != tc.want {
+			t.Errorf("%s: status %d, want %d", tc.name, rec.Code, tc.want)
+		}
+		if tc.want == 403 && !strings.Contains(rec.Header().Get("WWW-Authenticate"), "insufficient_scope") {
+			t.Errorf("%s: challenge %q", tc.name, rec.Header().Get("WWW-Authenticate"))
+		}
+	}
+	if len(reasons) != 4 || reasons[0] != "orders:forbidden" {
+		t.Errorf("observed %v, want 4 orders:forbidden", reasons)
+	}
+}
+
+func TestFailureReasons(t *testing.T) {
+	v := verifier(t, fileKeySet(t))
+	tok := func(kid string, mut func(jwt.MapClaims)) string {
+		return sign(t, jwt.SigningMethodRS256, kid, testKeys.rsa, claims(mut))
+	}
+	good := tok("rsa-1", nil)
+	for want, token := range map[string]string{
+		"expired":       tok("rsa-1", func(c jwt.MapClaims) { c["exp"] = time.Now().Add(-time.Hour).Unix() }),
+		"audience":      tok("rsa-1", func(c jwt.MapClaims) { c["aud"] = "other" }),
+		"issuer":        tok("rsa-1", func(c jwt.MapClaims) { c["iss"] = "evil" }),
+		"unknown_key":   tok("nope", nil),
+		"signature":     good[:strings.LastIndex(good, ".")+1] + strings.Repeat("A", 342),
+		"invalid_token": "garbage",
+	} {
+		_, err := v.Verify(context.Background(), token)
+		if got := failureReason(err); got != want {
+			t.Errorf("reason = %q, want %q (%v)", got, want, err)
+		}
+	}
+}
+
+func FuzzParseJWKS(f *testing.F) {
+	f.Add([]byte(`{"keys":[{"kty":"RSA","kid":"a","n":"AQAB","e":"AQAB"}]}`))
+	f.Add([]byte(`{"keys":[{"kty":"EC","crv":"P-256","x":"AA","y":"AA"},{"kty":"OKP","crv":"Ed25519","x":"AA"}]}`))
+	f.Fuzz(func(t *testing.T, data []byte) {
+		keys, err := parseJWKS(data)
+		if err == nil && len(keys) == 0 {
+			t.Fatal("no keys and no error")
+		}
+	})
 }

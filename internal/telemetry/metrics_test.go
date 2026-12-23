@@ -100,14 +100,47 @@ func TestHandlerExposesTargets(t *testing.T) {
 	}
 }
 
-func TestStatusRecorderFlushAndUnwrap(t *testing.T) {
-	rec := httptest.NewRecorder()
-	s := &statusRecorder{ResponseWriter: rec}
-	if s.Unwrap() != rec {
-		t.Fatal("Unwrap did not return the wrapped writer")
+func TestMiddlewareCountsAbortedResponses(t *testing.T) {
+	m := NewMetrics()
+	h := m.Middleware(func(*http.Request) string { return "files" }, http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = w.Write([]byte("half"))
+		panic(http.ErrAbortHandler)
+	}))
+	func() {
+		defer func() {
+			if recover() == nil {
+				t.Error("the abort did not reach net/http")
+			}
+		}()
+		h.ServeHTTP(httptest.NewRecorder(), httptest.NewRequest(http.MethodGet, "/", nil))
+	}()
+	if testutil.ToFloat64(m.Aborted.WithLabelValues("files")) != 1 || testutil.ToFloat64(m.Requests.WithLabelValues("files", "GET", "200")) != 1 {
+		t.Error("aborted request not counted")
 	}
-	s.Flush()
-	if !rec.Flushed {
-		t.Fatal("Flush not forwarded")
+	if testutil.ToFloat64(m.InFlight) != 0 {
+		t.Error("aborted request still in flight")
+	}
+}
+
+func TestDependencyGauges(t *testing.T) {
+	m := NewMetrics()
+	m.SetRedisUp(true)
+	m.ObserveJWKS(3)
+	if testutil.ToFloat64(m.RedisUp) != 1 || testutil.ToFloat64(m.JWKSKeys) != 3 || testutil.ToFloat64(m.JWKSLastSuccess) == 0 {
+		t.Error("gauges not set")
+	}
+	m.SetRedisUp(false)
+	if testutil.ToFloat64(m.RedisUp) != 0 {
+		t.Error("redis still up")
+	}
+	m.ObserveHealthChange("orders", "o:1", false)
+	m.ObserveHealthChange("orders", "o:1", true)
+	if testutil.CollectAndCount(m.HealthChanges) != 2 {
+		t.Error("health changes not counted by direction")
+	}
+	m.SetBreakerState("orders", 1, "open")
+	m.ForgetUpstream("orders")
+	if testutil.CollectAndCount(m.BreakerState) != 0 {
+		t.Error("removed upstream still exported")
 	}
 }

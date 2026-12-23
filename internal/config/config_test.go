@@ -209,6 +209,62 @@ routes: [{name: r, path_prefix: /, upstream: a}]`, "tracing: endpoint"},
 tracing: {sample_ratio: 1.5}
 upstreams: [{name: a, targets: [{url: "http://a"}]}]
 routes: [{name: r, path_prefix: /, upstream: a}]`, "sample_ratio"},
+		{"jwt without issuer", `
+auth: {jwt: {jwks_file: /j, audience: x}}
+upstreams: [{name: a, targets: [{url: "http://a"}]}]
+routes: [{name: r, path_prefix: /, upstream: a}]`, "issuer is required"},
+		{"jwt without audience", `
+auth: {jwt: {jwks_file: /j, issuer: x}}
+upstreams: [{name: a, targets: [{url: "http://a"}]}]
+routes: [{name: r, path_prefix: /, upstream: a}]`, "audience is required"},
+		{"jwks over http", `
+auth: {jwt: {jwks_url: "http://idp/jwks", issuer: x, audience: y}}
+upstreams: [{name: a, targets: [{url: "http://a"}]}]
+routes: [{name: r, path_prefix: /, upstream: a}]`, "must use https"},
+		{"credentials in target", `
+
+upstreams: [{name: a, targets: [{url: "http://user:pass@a"}]}]
+routes: [{name: r, path_prefix: /, upstream: a}]`, "must not carry credentials"},
+		{"negative max_in_flight", `
+
+upstreams: [{name: a, max_in_flight: -1, targets: [{url: "http://a"}]}]
+routes: [{name: r, path_prefix: /, upstream: a}]`, "max_in_flight"},
+		{"timeout over write timeout", `
+
+upstreams: [{name: a, targets: [{url: "http://a"}]}]
+routes: [{name: r, path_prefix: /, upstream: a, timeout: 5m}]`, "longer than server.write_timeout"},
+		{"per-try timeout on a stream", `
+
+upstreams: [{name: a, targets: [{url: "http://a"}]}]
+routes: [{name: r, path_prefix: /, upstream: a, streaming: true, retries: {attempts: 1, per_try_timeout: 1s}}]`, "cut a streaming response"},
+		{"require without auth", `
+
+upstreams: [{name: a, targets: [{url: "http://a"}]}]
+routes: [{name: r, path_prefix: /, upstream: a, require: {scopes: [x]}}]`, "require needs an auth mode"},
+		{"unknown pre-auth policy", `
+
+upstreams: [{name: a, targets: [{url: "http://a"}]}]
+routes: [{name: r, path_prefix: /, upstream: a, pre_auth_rate_limit: p}]`, "unknown rate limit policy"},
+		{"pre-auth policy by subject", `
+rate_limit: {policies: [{name: p, requests: 1, period: 1s}]}
+upstreams: [{name: a, targets: [{url: "http://a"}]}]
+routes: [{name: r, path_prefix: /, upstream: a, pre_auth_rate_limit: p}]`, "needs a policy with key"},
+		{"bad response header", `
+
+upstreams: [{name: a, targets: [{url: "http://a"}]}]
+routes: [{name: r, path_prefix: /, upstream: a, response_headers: {set: {"bad name": x}}}]`, "invalid header"},
+		{"cors without origins", `
+
+upstreams: [{name: a, targets: [{url: "http://a"}]}]
+routes: [{name: r, path_prefix: /, upstream: a, cors: {}}]`, "allowed_origins is required"},
+		{"cors bad origin", `
+
+upstreams: [{name: a, targets: [{url: "http://a"}]}]
+routes: [{name: r, path_prefix: /, upstream: a, cors: {allowed_origins: ["https://a.example/"]}}]`, "must look like"},
+		{"cors any origin with credentials", `
+
+upstreams: [{name: a, targets: [{url: "http://a"}]}]
+routes: [{name: r, path_prefix: /, upstream: a, cors: {allowed_origins: ["*"], allow_credentials: true}}]`, "needs explicit origins"},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -238,7 +294,7 @@ routes: [{name: r, path_prefix: /, upstream: a}]`))
 func TestAuthAndRateLimitDefaults(t *testing.T) {
 	cfg, err := Parse(strings.NewReader(`
 auth:
-  jwt: {jwks_url: "https://idp.example/jwks"}
+  jwt: {jwks_url: "https://idp.example/jwks", issuer: "https://idp.example", audience: gw}
   api_keys: [{id: k, sha256: ` + strings.Repeat("AB", 32) + `}]
 rate_limit:
   redis: {addr: "redis:6379"}
@@ -286,7 +342,7 @@ routes: [{name: r, path_prefix: /, upstream: a, retries: {attempts: 2}}]`))
 		cb.FailureRatio != 0.5 || cb.OpenTimeout.Std() != 15*time.Second || cb.HalfOpenProbes != 3 {
 		t.Errorf("breaker defaults: %+v", cb)
 	}
-	if b := cfg.Upstreams[0].RetryBudget; b.Ratio != 0.2 || b.MinPerSecond != 3 {
+	if b := cfg.Upstreams[0].RetryBudget; *b.Ratio != 0.2 || *b.MinPerSecond != 3 {
 		t.Errorf("budget defaults: %+v", b)
 	}
 	if r := cfg.Routes[0].Retries; r.Backoff.Std() != 25*time.Millisecond || r.MaxBackoff.Std() != 250*time.Millisecond {
@@ -335,4 +391,47 @@ func TestShippedConfigsAreValid(t *testing.T) {
 			t.Errorf("%s: %v", f, err)
 		}
 	}
+}
+
+func TestExplicitZeroIsKept(t *testing.T) {
+	cfg, err := Parse(strings.NewReader(`
+tracing: {sample_ratio: 0}
+upstreams: [{name: a, targets: [{url: "http://a"}], retry_budget: {ratio: 0, min_per_second: 0}}]
+routes: [{name: r, path_prefix: /, upstream: a}]`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	b := cfg.Upstreams[0].RetryBudget
+	if *cfg.Tracing.SampleRatio != 0 || *b.Ratio != 0 || *b.MinPerSecond != 0 {
+		t.Fatalf("explicit zeros replaced: sample %v, budget %v/%v", *cfg.Tracing.SampleRatio, *b.Ratio, *b.MinPerSecond)
+	}
+	if cfg.Server.AdminListen != "127.0.0.1:9090" {
+		t.Errorf("admin_listen default = %s, want loopback only", cfg.Server.AdminListen)
+	}
+}
+
+func TestJWKSOverHTTPNeedsOptIn(t *testing.T) {
+	for _, jwt := range []string{
+		`jwks_url: "http://localhost:1/jwks"`, `jwks_url: "http://127.0.0.1/jwks"`, `jwks_url: "http://[::1]/jwks"`,
+		`jwks_url: "http://idp/jwks", insecure_jwks: true`,
+	} {
+		if _, err := Parse(strings.NewReader(`
+auth: {jwt: {` + jwt + `, issuer: x, allow_any_audience: true}}
+upstreams: [{name: a, targets: [{url: "http://a"}]}]
+routes: [{name: r, path_prefix: /, auth: jwt, upstream: a}]`)); err != nil {
+			t.Errorf("%s: %v", jwt, err)
+		}
+	}
+}
+
+func FuzzParse(f *testing.F) {
+	f.Add(validYAML)
+	f.Add("routes: [{cors: {}}]")
+	f.Add("auth: {jwt: }\nupstreams: [{targets: [{url: '%'}]}]")
+	f.Fuzz(func(t *testing.T, doc string) {
+		cfg, err := Parse(strings.NewReader(doc))
+		if (cfg == nil) == (err == nil) {
+			t.Fatal("want either a config or an error")
+		}
+	})
 }

@@ -4,6 +4,7 @@ package router
 import (
 	"maps"
 	"net"
+	"net/url"
 	"slices"
 	"strings"
 
@@ -19,11 +20,6 @@ type Route struct {
 // AllowsMethod reports whether the route accepts method. A route with no methods accepts all.
 func (r *Route) AllowsMethod(method string) bool {
 	return len(r.methods) == 0 || r.methods[method]
-}
-
-// Allow returns the route's methods for an Allow header, sorted.
-func (r *Route) Allow() string {
-	return strings.Join(slices.Sorted(maps.Keys(r.methods)), ", ")
 }
 
 // Rewrite returns the upstream path for an incoming path that matched this route.
@@ -55,6 +51,8 @@ type Result struct {
 	Route *Route
 	// MethodNotAllowed is set when a route matched the host and path but not the method.
 	MethodNotAllowed bool
+	// Allow lists the accepted methods, for the Allow header of a 405.
+	Allow string
 }
 
 // New compiles routes. Precedence: exact host, then wildcard host, then any host;
@@ -86,26 +84,55 @@ func New(routes []config.Route) *Router {
 // Routes returns the compiled routes in match order.
 func (rt *Router) Routes() []*Route { return rt.routes }
 
-// Match finds the route for host, path and method.
+// Match finds the route for host, path and method. The most specific host and prefix
+// decide: routes sharing them may split the methods between them, but a method none of
+// them accepts is a 405. It never falls through to a more general route, which could
+// have weaker authentication.
 func (rt *Router) Match(host, path, method string) Result {
 	host = normalizeHost(host)
-	var res Result
+	var first *Route
+	var allowed map[string]bool
 	for _, r := range rt.routes {
+		if first != nil && !samePlace(first, r) {
+			continue // only routes for the same place may add methods
+		}
 		if !hostMatches(r.Host, host) || !pathMatches(r.PathPrefix, path) {
 			continue
 		}
 		if r.AllowsMethod(method) {
 			return Result{Route: r}
 		}
-		res.MethodNotAllowed = true
-		if res.Route == nil {
-			res.Route = r
+		if first == nil {
+			first, allowed = r, make(map[string]bool, len(r.methods))
+		}
+		maps.Copy(allowed, r.methods)
+	}
+	if first == nil {
+		return Result{}
+	}
+	return Result{Route: first, MethodNotAllowed: true, Allow: strings.Join(slices.Sorted(maps.Keys(allowed)), ", ")}
+}
+
+func samePlace(a, b *Route) bool {
+	return a.Host == b.Host && trimSlash(a.PathPrefix) == trimSlash(b.PathPrefix)
+}
+
+// Canonical reports whether u's path means the same to the gateway and to any
+// upstream. Dot segments, empty segments and backslashes are read differently by
+// different servers, so /public/../admin could match a public route here and be served
+// as /admin there. It looks at the decoded path, so %2e%2e and ..%2f are caught too. A
+// lone %2F inside a segment is fine: it is matched decoded and forwarded still encoded.
+func Canonical(u *url.URL) bool {
+	p := u.Path
+	if !strings.HasPrefix(p, "/") || strings.Contains(p, "//") || strings.Contains(p, "\\") {
+		return false
+	}
+	for seg := range strings.SplitSeq(p, "/") {
+		if seg == "." || seg == ".." {
+			return false
 		}
 	}
-	if !res.MethodNotAllowed {
-		res.Route = nil
-	}
-	return res
+	return true
 }
 
 func hostRank(h string) int {

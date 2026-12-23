@@ -28,6 +28,15 @@ one bad target; it does not help when every target of a service is unhealthy.
   client yet: `ModifyResponse` drains and drops the response and the request is sent
   again.
 
+- **A response that breaks off half way is a failure** even though its status was 200, and
+  releasing its slot is deferred, because `ReverseProxy` reports the cut as a panic. A
+  client that hangs up is not a failure.
+- **Results are tied to the breaker state they started in**: a slow call admitted before
+  the breaker opened cannot close it later, and a probe that never reports is given up on
+  after another `open_timeout`, so the breaker cannot get stuck half-open.
+- **`max_in_flight` per upstream** (a bulkhead, off by default) covers the case the breaker
+  sees late: a service that is slow but not failing.
+
 ## Consequences
 
 - During a full outage the upstream sees at most `1 + ratio` times the incoming load

@@ -8,6 +8,7 @@ import (
 	"log/slog"
 	"math"
 	"net/http"
+	"net/netip"
 	"strconv"
 	"sync/atomic"
 	"time"
@@ -33,6 +34,8 @@ type Guard struct {
 	local    *LocalLimiter
 	logger   *slog.Logger
 	observer Observer
+	// OnRedis, when set before use, is told whether the last Redis call worked.
+	OnRedis func(up bool)
 
 	// After a Redis error the guard stops calling Redis for backoff, so an outage costs
 	// one timeout per backoff window instead of one per request.
@@ -87,11 +90,13 @@ func (g *Guard) decide(ctx context.Context, key string, p Policy) (Result, strin
 	if g.now().UnixNano() >= g.redisDownTil.Load() {
 		res, err := g.redis.Allow(ctx, key, p)
 		if err == nil {
+			g.reportRedis(true)
 			return res, SourceRedis, nil
 		}
 		if ctx.Err() != nil {
 			return Result{}, SourceRedis, ctx.Err()
 		}
+		g.reportRedis(false)
 		g.redisDownTil.Store(g.now().Add(g.backoff).UnixNano())
 		g.logger.Warn("redis rate limiter failed, using fallback",
 			slog.String("policy", p.Name), slog.String("mode", p.OnRedisError), slog.Any("error", err))
@@ -107,12 +112,32 @@ func (g *Guard) decide(ctx context.Context, key string, p Policy) (Result, strin
 	}
 }
 
+func (g *Guard) reportRedis(up bool) {
+	if g.OnRedis != nil {
+		g.OnRedis(up)
+	}
+}
+
+// ipv6ClientBits is the network an IPv6 client is limited by. Providers hand out at
+// least a /64, so limiting single addresses would give each client 2^64 budgets.
+const ipv6ClientBits = 64
+
+func clientNetwork(ip netip.Addr) string {
+	if ip.Is6() && !ip.Is4In6() {
+		if p, err := ip.WithZone("").Prefix(ipv6ClientBits); err == nil {
+			return p.String()
+		}
+	}
+	return ip.String()
+}
+
 // BucketKey builds the Redis key for a request: the policy, optionally the route,
 // and the caller's identity. Long identities are hashed to bound key size.
 func BucketKey(p Policy, route string, info *middleware.Info) string {
-	identity := "ip:" + info.ClientIP.String()
+	identity := "ip:" + clientNetwork(info.ClientIP)
 	if p.Key == config.KeySubject && info.Subject != "" {
-		identity = "sub:" + info.Subject
+		// The method keeps a JWT subject and an API key ID with the same name apart.
+		identity = "sub:" + info.AuthMethod + ":" + info.Subject
 	}
 	if len(identity) > 96 {
 		sum := sha256.Sum256([]byte(identity))

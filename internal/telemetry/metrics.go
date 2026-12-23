@@ -9,6 +9,8 @@ import (
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/prometheus/client_golang/prometheus/collectors"
 	"github.com/prometheus/client_golang/prometheus/promhttp"
+
+	"github.com/TheOnemoxh/go-api-gateway/internal/middleware"
 )
 
 // Metrics are registered once per process and survive configuration reloads. Label
@@ -28,6 +30,13 @@ type Metrics struct {
 	BreakerChanges   *prometheus.CounterVec
 	ConfigReloads    *prometheus.CounterVec
 	BuildInfo        *prometheus.GaugeVec
+	Aborted          *prometheus.CounterVec
+	UpstreamRejected *prometheus.CounterVec
+	AuthFailures     *prometheus.CounterVec
+	HealthChanges    *prometheus.CounterVec
+	JWKSKeys         *prometheus.GaugeVec
+	JWKSLastSuccess  *prometheus.GaugeVec
+	RedisUp          *prometheus.GaugeVec
 }
 
 // Latency buckets from 1ms to 10s: gateway overhead lives in the first buckets,
@@ -84,12 +93,41 @@ func NewMetrics() *Metrics {
 			Name: "gateway_build_info",
 			Help: "Always 1; the version label tells which build is running.",
 		}, []string{"version"}),
+		Aborted: prometheus.NewCounterVec(prometheus.CounterOpts{
+			Name: "gateway_requests_aborted_total",
+			Help: "Requests whose response was cut before the end, by route.",
+		}, []string{"route"}),
+		UpstreamRejected: prometheus.NewCounterVec(prometheus.CounterOpts{
+			Name: "gateway_upstream_rejected_total",
+			Help: "Requests refused without calling the upstream, by reason (capacity, circuit_open, no_target).",
+		}, []string{"upstream", "reason"}),
+		AuthFailures: prometheus.NewCounterVec(prometheus.CounterOpts{
+			Name: "gateway_auth_failures_total",
+			Help: "Requests rejected by authentication or authorization, by route and reason.",
+		}, []string{"route", "reason"}),
+		HealthChanges: prometheus.NewCounterVec(prometheus.CounterOpts{
+			Name: "gateway_target_health_transitions_total",
+			Help: "Active health check verdict changes, by target and new state.",
+		}, []string{"upstream", "target", "to"}),
+		JWKSKeys: prometheus.NewGaugeVec(prometheus.GaugeOpts{
+			Name: "gateway_jwks_keys",
+			Help: "Signing keys currently loaded.",
+		}, nil),
+		JWKSLastSuccess: prometheus.NewGaugeVec(prometheus.GaugeOpts{
+			Name: "gateway_jwks_last_success_timestamp_seconds",
+			Help: "When the signing keys were last loaded, as a Unix time.",
+		}, nil),
+		RedisUp: prometheus.NewGaugeVec(prometheus.GaugeOpts{
+			Name: "gateway_ratelimit_redis_up",
+			Help: "1 while the shared rate limiter answers, 0 while policies run their fallback.",
+		}, nil),
 	}
 	m.Registry.MustRegister(
 		collectors.NewGoCollector(),
 		collectors.NewProcessCollector(collectors.ProcessCollectorOpts{}),
 		m.Requests, m.RequestDuration, m.InFlight, m.UpstreamAttempts, m.UpstreamDuration,
 		m.Retries, m.RateLimit, m.BreakerState, m.BreakerChanges, m.ConfigReloads, m.BuildInfo,
+		m.Aborted, m.UpstreamRejected, m.AuthFailures, m.HealthChanges, m.JWKSKeys, m.JWKSLastSuccess, m.RedisUp,
 	)
 	return m
 }
@@ -143,12 +181,50 @@ func (m *Metrics) Handler() http.Handler {
 
 // ObserveRequest records one finished request.
 func (m *Metrics) ObserveRequest(route, method string, code int, took time.Duration) {
-	if route == "" {
-		route = "unmatched"
-	}
+	route = routeLabel(route)
 	m.Requests.WithLabelValues(route, normalizeMethod(method), strconv.Itoa(code)).Inc()
 	m.RequestDuration.WithLabelValues(route).Observe(took.Seconds())
 }
+
+func routeLabel(route string) string {
+	if route == "" {
+		return "unmatched"
+	}
+	return route
+}
+
+// ObserveAuthFailure records one request rejected by authentication or authorization.
+func (m *Metrics) ObserveAuthFailure(route, reason string) {
+	m.AuthFailures.WithLabelValues(route, reason).Inc()
+}
+
+// ObserveHealthChange records an active health check changing its verdict on a target.
+func (m *Metrics) ObserveHealthChange(upstream, target string, healthy bool) {
+	to := "unhealthy"
+	if healthy {
+		to = "healthy"
+	}
+	m.HealthChanges.WithLabelValues(upstream, target, to).Inc()
+}
+
+// ObserveJWKS records a successful key set load.
+func (m *Metrics) ObserveJWKS(keys int) {
+	m.JWKSKeys.WithLabelValues().Set(float64(keys))
+	m.JWKSLastSuccess.WithLabelValues().SetToCurrentTime()
+}
+
+// SetRedisUp records whether the shared rate limiter is reachable.
+func (m *Metrics) SetRedisUp(up bool) {
+	if up {
+		m.RedisUp.WithLabelValues().Set(1)
+	} else {
+		m.RedisUp.WithLabelValues().Set(0)
+	}
+}
+
+// ForgetUpstream drops the state gauge of an upstream a reload removed, so dashboards
+// and alerts do not keep showing its last value. Counters stay, as Prometheus expects.
+func (m *Metrics) ForgetUpstream(name string) { m.BreakerState.DeleteLabelValues(name) }
 
 // ObserveAttempt records one try against an upstream.
 func (m *Metrics) ObserveAttempt(upstream string, ok, retry bool, took time.Duration) {
@@ -196,38 +272,16 @@ func (m *Metrics) Middleware(routeOf func(*http.Request) string, next http.Handl
 		start := time.Now()
 		m.InFlight.Inc()
 		defer m.InFlight.Dec()
-		rec := &statusRecorder{ResponseWriter: w}
+		rec := middleware.NewRecorder(w)
+		aborted := true
+		defer func() {
+			route := routeOf(r)
+			m.ObserveRequest(route, r.Method, rec.Status(), time.Since(start))
+			if aborted {
+				m.Aborted.WithLabelValues(routeLabel(route)).Inc()
+			}
+		}()
 		next.ServeHTTP(rec, r)
-		m.ObserveRequest(routeOf(r), r.Method, rec.status(), time.Since(start))
+		aborted = false
 	})
 }
-
-type statusRecorder struct {
-	http.ResponseWriter
-	code int
-}
-
-func (s *statusRecorder) WriteHeader(code int) {
-	if s.code == 0 {
-		s.code = code
-	}
-	s.ResponseWriter.WriteHeader(code)
-}
-
-func (s *statusRecorder) Write(b []byte) (int, error) {
-	if s.code == 0 {
-		s.code = http.StatusOK
-	}
-	return s.ResponseWriter.Write(b)
-}
-
-func (s *statusRecorder) status() int {
-	if s.code == 0 {
-		return http.StatusOK
-	}
-	return s.code
-}
-
-func (s *statusRecorder) Unwrap() http.ResponseWriter { return s.ResponseWriter }
-
-func (s *statusRecorder) Flush() { _ = http.NewResponseController(s.ResponseWriter).Flush() }

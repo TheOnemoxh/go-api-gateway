@@ -1,0 +1,80 @@
+# Alerts on symptoms callers feel first, then on causes. The demo has no Alertmanager:
+# firing alerts show at http://localhost:9095/alerts.
+groups:
+  - name: go-api-gateway
+    rules:
+      - alert: GatewayDown
+        expr: up{job="gateway"} == 0
+        for: 1m
+        labels: { severity: critical }
+        annotations:
+          summary: "{{ $labels.instance }} cannot be scraped"
+
+      - alert: GatewayHighErrorRate
+        # The rate floor keeps a couple of errors at night from paging anyone.
+        expr: |
+          sum by (route) (rate(gateway_requests_total{code=~"5.."}[5m]))
+            / sum by (route) (rate(gateway_requests_total[5m])) > 0.05
+          and sum by (route) (rate(gateway_requests_total[5m])) > 0.1
+        for: 5m
+        labels: { severity: critical }
+        annotations:
+          summary: "Route {{ $labels.route }} answers {{ $value | humanizePercentage }} 5xx"
+
+      - alert: GatewayHighLatency
+        expr: |
+          histogram_quantile(0.99, sum by (route, le) (rate(gateway_request_duration_seconds_bucket[5m]))) > 1
+        for: 10m
+        labels: { severity: warning }
+        annotations:
+          summary: "p99 of route {{ $labels.route }} is {{ $value | humanizeDuration }}"
+
+      - alert: GatewayCircuitBreakerOpen
+        # Not "state == 1": the breaker flips to half-open on every probe.
+        expr: max by (upstream) (max_over_time(gateway_circuit_breaker_state[1m])) > 0
+        for: 2m
+        labels: { severity: critical }
+        annotations:
+          summary: "Requests to {{ $labels.upstream }} are being refused"
+
+      - alert: GatewayUpstreamTargetDown
+        expr: min by (upstream, target) (gateway_upstream_target_healthy) == 0
+        for: 5m
+        labels: { severity: warning }
+        annotations:
+          summary: "{{ $labels.target }} has been out of rotation in {{ $labels.upstream }} for 5 minutes"
+
+      - alert: GatewayUpstreamAtCapacity
+        expr: sum by (upstream) (rate(gateway_upstream_rejected_total{reason="capacity"}[5m])) > 0
+        for: 5m
+        labels: { severity: warning }
+        annotations:
+          summary: "{{ $labels.upstream }} keeps hitting max_in_flight"
+
+      - alert: GatewayRateLimitRedisDown
+        expr: gateway_ratelimit_redis_up == 0
+        for: 2m
+        labels: { severity: warning }
+        annotations:
+          summary: "{{ $labels.instance }} is on the fallback rate limits"
+
+      - alert: GatewaySigningKeysMissing
+        expr: gateway_jwks_keys == 0
+        for: 1m
+        labels: { severity: critical }
+        annotations:
+          summary: "{{ $labels.instance }} has no signing keys, so every JWT is refused"
+
+      - alert: GatewaySigningKeysStale
+        # Three times the longest refresh_interval in use here (10m) plus slack.
+        expr: time() - gateway_jwks_last_success_timestamp_seconds > 2700
+        for: 5m
+        labels: { severity: warning }
+        annotations:
+          summary: "{{ $labels.instance }} has not refreshed its signing keys for {{ $value | humanizeDuration }}"
+
+      - alert: GatewayConfigReloadFailed
+        expr: increase(gateway_config_reloads_total{result="failure"}[15m]) > 0
+        labels: { severity: warning }
+        annotations:
+          summary: "{{ $labels.instance }} rejected a config reload and still runs the old one"

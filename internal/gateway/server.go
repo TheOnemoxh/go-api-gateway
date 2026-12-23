@@ -103,6 +103,14 @@ func (s *Server) Serve(ctx context.Context, pubLn, admLn net.Listener) error {
 
 	s.logger.Info("shutting down", slog.Duration("timeout", s.cfg.ShutdownTimeout.Std()))
 	s.draining.Store(true)
+	if d := s.cfg.DrainDelay.Std(); d > 0 {
+		// Still serving: load balancers need time to see /readyz fail and look elsewhere.
+		select {
+		case <-time.After(d):
+		case err := <-errc:
+			s.logger.Warn("listener failed while draining", slog.Any("error", err))
+		}
+	}
 	shutdownCtx, cancel := context.WithTimeout(context.Background(), s.cfg.ShutdownTimeout.Std())
 	defer cancel()
 	err := errors.Join(s.public.Shutdown(shutdownCtx), s.admin.Shutdown(shutdownCtx))

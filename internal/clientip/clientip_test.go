@@ -1,6 +1,7 @@
 package clientip
 
 import (
+	"net/http"
 	"net/http/httptest"
 	"net/netip"
 	"testing"
@@ -52,4 +53,17 @@ func TestRemoteAddrWithoutPort(t *testing.T) {
 	if RemoteAddr(req).IsValid() {
 		t.Fatal("garbage remote addr parsed as valid")
 	}
+}
+
+func FuzzClientIP(f *testing.F) {
+	f.Add("10.0.0.1:1", "1.2.3.4, 10.0.0.2")
+	f.Add("[::1]:1", "::ffff:10.0.0.1,,")
+	r := New([]netip.Prefix{netip.MustParsePrefix("10.0.0.0/8")})
+	f.Fuzz(func(t *testing.T, remote, xff string) {
+		req := &http.Request{RemoteAddr: remote, Header: http.Header{"X-Forwarded-For": {xff}}}
+		peer := RemoteAddr(req)
+		if got := r.ClientIP(req); !r.IsTrusted(peer) && got != peer {
+			t.Fatalf("untrusted peer %v moved the client IP to %v", peer, got)
+		}
+	})
 }

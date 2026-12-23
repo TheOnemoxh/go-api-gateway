@@ -46,24 +46,24 @@ func TestProbe(t *testing.T) {
 	p := newPool(t, srv.URL+"/base?x=1")
 	tg := p.Targets()[0]
 	c := NewChecker(p, config.HealthCheck{Path: "/healthz", Timeout: config.Duration(time.Second)}, nil, discard(), nil)
-	if !c.Probe(context.Background(), tg) {
+	if c.Probe(context.Background(), tg) != nil {
 		t.Fatal("200 probe failed")
 	}
 	if gotPath != "/healthz" || gotQuery != "" {
 		t.Errorf("probe hit %s?%s, want /healthz with no query", gotPath, gotQuery)
 	}
 	status.Store(http.StatusServiceUnavailable)
-	if c.Probe(context.Background(), tg) {
+	if c.Probe(context.Background(), tg) == nil {
 		t.Fatal("503 probe passed")
 	}
 	status.Store(http.StatusFound)
-	if c.Probe(context.Background(), tg) {
+	if c.Probe(context.Background(), tg) == nil {
 		t.Fatal("redirect probe passed")
 	}
 
 	slow := NewChecker(p, config.HealthCheck{Path: "/slow", Timeout: config.Duration(20 * time.Millisecond)}, nil, discard(), nil)
 	status.Store(http.StatusOK)
-	if slow.Probe(context.Background(), tg) {
+	if slow.Probe(context.Background(), tg) == nil {
 		t.Fatal("probe slower than its timeout passed")
 	}
 }
@@ -74,7 +74,7 @@ func TestProbeUnreachable(t *testing.T) {
 	srv.Close()
 	p := newPool(t, addr)
 	c := NewChecker(p, config.HealthCheck{Path: "/", Timeout: config.Duration(100 * time.Millisecond)}, nil, discard(), nil)
-	if c.Probe(context.Background(), p.Targets()[0]) {
+	if c.Probe(context.Background(), p.Targets()[0]) == nil {
 		t.Fatal("probe of a closed server passed")
 	}
 }

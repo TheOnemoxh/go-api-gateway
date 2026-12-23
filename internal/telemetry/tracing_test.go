@@ -12,12 +12,14 @@ import (
 	"github.com/TheOnemoxh/go-api-gateway/internal/config"
 )
 
+func anyPeer(*http.Request) bool { return true }
+
 func TestDisabledTracerIsNoop(t *testing.T) {
 	tr, err := NewTracer(context.Background(), config.Tracing{}, "test")
 	if err != nil {
 		t.Fatal(err)
 	}
-	h := tr.Middleware(func(*http.Request) string { return "r" }, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	h := tr.Middleware(anyPeer, func(*http.Request) string { return "r" }, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		_, span := tr.StartAttempt(r.Context(), "svc", "host:1", 1)
 		defer span.End()
 		if span.SpanContext().IsValid() {
@@ -45,8 +47,9 @@ func TestTracerExportsAndPropagates(t *testing.T) {
 	}))
 	defer collector.Close()
 
+	all := 1.0
 	tr, err := NewTracer(context.Background(), config.Tracing{
-		Enabled: true, Endpoint: collector.URL + "/v1/traces", ServiceName: "gw-test", SampleRatio: 1,
+		Enabled: true, Endpoint: collector.URL + "/v1/traces", ServiceName: "gw-test", SampleRatio: &all,
 	}, "test")
 	if err != nil {
 		t.Fatal(err)
@@ -54,7 +57,7 @@ func TestTracerExportsAndPropagates(t *testing.T) {
 
 	const parent = "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01"
 	var outgoing string
-	h := tr.Middleware(func(*http.Request) string { return "orders" }, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	h := tr.Middleware(anyPeer, func(*http.Request) string { return "orders" }, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		ctx, span := tr.StartAttempt(r.Context(), "orders", "orders-1:8080", 1)
 		out := http.Header{}
 		tr.Inject(ctx, out)
@@ -69,6 +72,17 @@ func TestTracerExportsAndPropagates(t *testing.T) {
 	if !strings.HasPrefix(outgoing, "00-4bf92f3577b34da6a3ce929d0e0e4736-") || strings.Contains(outgoing, "00f067aa0ba902b7") {
 		t.Fatalf("outgoing traceparent = %q, want same trace with a new parent span", outgoing)
 	}
+	untrusted := tr.Middleware(func(*http.Request) bool { return false }, func(*http.Request) string { return "" },
+		http.HandlerFunc(func(_ http.ResponseWriter, r *http.Request) {
+			out := http.Header{}
+			tr.Inject(r.Context(), out)
+			outgoing = out.Get("Traceparent")
+		}))
+	untrusted.ServeHTTP(httptest.NewRecorder(), req)
+	if outgoing == "" || strings.Contains(outgoing, "4bf92f3577b34da6a3ce929d0e0e4736") {
+		t.Fatalf("traceparent of an untrusted client was continued: %q", outgoing)
+	}
+
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 	if err := tr.Shutdown(ctx); err != nil {
