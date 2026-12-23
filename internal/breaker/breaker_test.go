@@ -219,3 +219,50 @@ func TestStateString(t *testing.T) {
 		t.Fatal("name")
 	}
 }
+
+func halfOpen(t *testing.T) (*Breaker, *clock) {
+	t.Helper()
+	clk := &clock{t: time.Unix(1000, 0)}
+	b := New("svc", settings(), clk.now, nil)
+	for range 4 {
+		call(t, b, false)
+	}
+	clk.add(5 * time.Second)
+	if b.State() != HalfOpen {
+		t.Fatal("not half-open")
+	}
+	return b, clk
+}
+
+func TestLostProbesExpire(t *testing.T) {
+	b, clk := halfOpen(t)
+	lost, _ := b.Allow()
+	_, _ = b.Allow() // neither probe ever reports
+	if _, err := b.Allow(); !errors.Is(err, ErrOpen) {
+		t.Fatal("more probes than configured")
+	}
+	clk.add(5 * time.Second)
+	call(t, b, true)
+	lost(false, 0) // reports after being given up on: must not count
+	call(t, b, true)
+	if b.State() != Closed {
+		t.Fatalf("state = %s, want closed after two good probes", b.State())
+	}
+}
+
+func TestCallsFromBeforeTheTripAreNotProbes(t *testing.T) {
+	clk := &clock{t: time.Unix(1000, 0)}
+	b := New("svc", settings(), clk.now, nil)
+	old1, _ := b.Allow()
+	old2, _ := b.Allow()
+	for range 4 {
+		call(t, b, false)
+	}
+	clk.add(5 * time.Second)
+	_ = b.State() // half-open
+	old1(true, 0)
+	old2(true, 0)
+	if b.State() != HalfOpen {
+		t.Fatalf("state = %s: calls admitted before the trip closed the breaker", b.State())
+	}
+}

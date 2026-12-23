@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/netip"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -153,15 +154,24 @@ func TestBucketKey(t *testing.T) {
 	if got := BucketKey(bySubject, "orders", info); got != "gw:rl:test:ip:203.0.113.5" {
 		t.Errorf("anonymous subject key = %s", got)
 	}
-	info.Subject = "user-1"
-	if got := BucketKey(bySubject, "orders", info); got != "gw:rl:test:sub:user-1" {
+	info.Subject, info.AuthMethod = "user-1", "jwt"
+	if got := BucketKey(bySubject, "orders", info); got != "gw:rl:test:sub:jwt:user-1" {
 		t.Errorf("subject key = %s", got)
 	}
 	if got := BucketKey(byIP, "orders", info); got != "gw:rl:test:ip:203.0.113.5" {
 		t.Errorf("ip key = %s", got)
 	}
-	if got := BucketKey(perRoute, "orders", info); got != "gw:rl:test:orders:sub:user-1" {
+	if got := BucketKey(perRoute, "orders", info); got != "gw:rl:test:orders:sub:jwt:user-1" {
 		t.Errorf("per-route key = %s", got)
+	}
+	info.AuthMethod = "api_key"
+	if got := BucketKey(bySubject, "orders", info); got != "gw:rl:test:sub:api_key:user-1" {
+		t.Errorf("an API key shares the bucket of a JWT subject: %s", got)
+	}
+	for _, ip := range []string{"2001:db8:1:2::1", "2001:db8:1:2:ffff::9"} {
+		if got := BucketKey(byIP, "orders", &middleware.Info{ClientIP: netip.MustParseAddr(ip)}); got != "gw:rl:test:ip:2001:db8:1:2::/64" {
+			t.Errorf("%s: key = %s, want its /64", ip, got)
+		}
 	}
 	info.Subject = strings.Repeat("x", 500)
 	if got := BucketKey(bySubject, "orders", info); len(got) > 64 || !strings.HasPrefix(got, "gw:rl:test:h:") {
@@ -273,5 +283,26 @@ func TestGuardFailOpenOmitsRemainingHeader(t *testing.T) {
 	rec := serve(t, g, p)
 	if rec.Header().Get("RateLimit") != "" || rec.Header().Get("RateLimit-Policy") == "" {
 		t.Fatalf("headers = %v", rec.Header())
+	}
+}
+
+func TestLocalLimiterIsBounded(t *testing.T) {
+	l := NewLocalLimiter(nil)
+	p := policy(1, time.Hour, 1)
+	s := &l.shards[0]
+	for i := range maxKeysPerShard {
+		s.tats[strconv.Itoa(i)] = time.Now().Add(time.Hour).UnixMicro()
+	}
+	s.mu.Lock()
+	s.evictLocked()
+	s.mu.Unlock()
+	if len(s.tats) != maxKeysPerShard-1 {
+		t.Fatalf("shard holds %d keys after an eviction", len(s.tats))
+	}
+	for i := range 2000 {
+		_, _ = l.Allow(context.Background(), "new-"+strconv.Itoa(i), p)
+	}
+	if len(s.tats) > maxKeysPerShard {
+		t.Fatalf("shard grew to %d keys, cap is %d", len(s.tats), maxKeysPerShard)
 	}
 }

@@ -249,3 +249,29 @@ func BenchmarkLeastConn(b *testing.B) {
 		}
 	})
 }
+
+func TestInheritKeepsWhatIsKnown(t *testing.T) {
+	clk := &fakeClock{t: time.Unix(1000, 0)}
+	passive := config.Passive{MaxFailures: 1, EjectionTime: config.Duration(time.Minute), MaxEjectionPercent: 100}
+	build := func() *Pool {
+		return pool(t, config.BalancerRoundRobin, map[string]int{"a": 1, "b": 1}, passive, clk.Now)
+	}
+	old := build()
+	old.Targets()[0].SetActiveHealthy(false)
+	old.Targets()[1].ReportFailure()
+
+	next := build()
+	next.Inherit(old, true)
+	if next.Targets()[0].ActiveHealthy() || !next.Targets()[1].Ejected() {
+		t.Fatal("state lost in the swap")
+	}
+	clk.Advance(time.Minute)
+	if next.Targets()[1].Ejected() {
+		t.Fatal("inherited ejection never ends")
+	}
+	unchecked := build()
+	unchecked.Inherit(old, false)
+	if !unchecked.Targets()[0].ActiveHealthy() {
+		t.Fatal("marked down with no checker to bring it back")
+	}
+}

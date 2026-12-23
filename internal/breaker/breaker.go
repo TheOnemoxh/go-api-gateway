@@ -74,6 +74,10 @@ type Breaker struct {
 	// half-open bookkeeping
 	probesInFlight int
 	probesOK       int
+	lastProbeAt    time.Time
+	// gen changes with every transition, and when half-open probes expire. A call
+	// reports back only to the generation that admitted it.
+	gen uint64
 }
 
 type bucket struct {
@@ -96,6 +100,9 @@ func New(name string, s Settings, now func() time.Time, obs Observer) *Breaker {
 		bucketWidth: s.Window / time.Duration(s.Buckets),
 	}
 }
+
+// Settings returns the settings the breaker was built with.
+func (b *Breaker) Settings() Settings { return b.s }
 
 // Name returns the breaker's name.
 func (b *Breaker) Name() string { return b.name }
@@ -129,27 +136,40 @@ func (b *Breaker) Allow() (done func(success bool, took time.Duration), err erro
 		b.notify(from, to)
 		return nil, ErrOpen
 	case HalfOpen:
+		if b.probesInFlight+b.probesOK >= b.s.HalfOpenProbes && b.now().Sub(b.lastProbeAt) >= b.s.OpenTimeout {
+			// A probe that has not reported for a whole open timeout is given up on.
+			// Without this, a lost or endless probe would hold its slot forever.
+			b.probesInFlight = 0
+			b.gen++
+		}
 		if b.probesInFlight+b.probesOK >= b.s.HalfOpenProbes {
 			b.mu.Unlock()
 			b.notify(from, to)
 			return nil, ErrOpen
 		}
 		b.probesInFlight++
+		b.lastProbeAt = b.now()
 	}
+	gen := b.gen
 	b.mu.Unlock()
 	b.notify(from, to)
 
 	var once sync.Once
 	return func(success bool, took time.Duration) {
-		once.Do(func() { b.record(success, took) })
+		once.Do(func() { b.record(gen, success, took) })
 	}, nil
 }
 
-func (b *Breaker) record(success bool, took time.Duration) {
+func (b *Breaker) record(gen uint64, success bool, took time.Duration) {
 	if b.s.SlowCallDuration > 0 && took > b.s.SlowCallDuration {
 		success = false
 	}
 	b.mu.Lock()
+	if gen != b.gen {
+		// Admitted under a state that is gone: too late to teach anything about this one.
+		b.mu.Unlock()
+		return
+	}
 	var from, to State
 	changed := false
 	now := b.now()
@@ -178,7 +198,7 @@ func (b *Breaker) record(success bool, took time.Duration) {
 			}
 		}
 	case Open:
-		// A call admitted before the breaker opened finished late; nothing to learn.
+		// Unreachable: no call is admitted while open.
 	}
 	b.mu.Unlock()
 	if changed {
@@ -191,6 +211,7 @@ func (b *Breaker) record(success bool, took time.Duration) {
 func (b *Breaker) advanceLocked() (State, State) {
 	if b.state == Open && b.now().Sub(b.openedAt) >= b.s.OpenTimeout {
 		b.state = HalfOpen
+		b.gen++
 		b.probesInFlight, b.probesOK = 0, 0
 		return Open, HalfOpen
 	}
@@ -199,11 +220,13 @@ func (b *Breaker) advanceLocked() (State, State) {
 
 func (b *Breaker) tripLocked(now time.Time) {
 	b.state = Open
+	b.gen++
 	b.openedAt = now
 }
 
 func (b *Breaker) resetLocked() {
 	b.state = Closed
+	b.gen++
 	for i := range b.buckets {
 		b.buckets[i] = bucket{}
 	}

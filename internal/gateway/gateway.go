@@ -53,6 +53,10 @@ type Options struct {
 	// Metrics and Tracer are shared across reloads. Nil values get private defaults.
 	Metrics *telemetry.Metrics
 	Tracer  *telemetry.Tracer
+
+	// prev is the gateway being replaced by a reload. Signing keys, target health,
+	// breaker state and local buckets carry over from it where the config still matches.
+	prev *Gateway
 }
 
 // New builds a gateway from a validated config.
@@ -72,25 +76,36 @@ func New(cfg *config.Config, logger *slog.Logger, opts Options) (*Gateway, error
 	for _, u := range cfg.Upstreams {
 		pool := balancer.NewPool(u, opts.Clock)
 		g.pools[u.Name] = pool
-		up := &proxy.Upstream{Pool: pool, Budget: retry.NewBudget(u.RetryBudget.Ratio, u.RetryBudget.MinPerSecond, nil)}
+		if opts.prev != nil && opts.prev.pools[u.Name] != nil {
+			pool.Inherit(opts.prev.pools[u.Name], u.HealthCheck != nil)
+		}
+		up := &proxy.Upstream{Pool: pool, Budget: newBudget(u.RetryBudget), MaxInFlight: int64(u.MaxInFlight)}
 		if cb := u.CircuitBreaker; cb != nil {
-			up.Breaker = breaker.New(u.Name, breaker.Settings{
+			settings := breaker.Settings{
 				Window: cb.Window.Std(), Buckets: cb.Buckets, MinRequests: cb.MinRequests,
 				FailureRatio: cb.FailureRatio, SlowCallDuration: cb.SlowCallDuration.Std(),
 				OpenTimeout: cb.OpenTimeout.Std(), HalfOpenProbes: cb.HalfOpenProbes,
-			}, nil, g.logBreaker)
+			}
+			if opts.prev != nil {
+				up.Breaker = opts.prev.breakers[u.Name]
+			}
+			if up.Breaker == nil || up.Breaker.Settings() != settings {
+				up.Breaker = breaker.New(u.Name, settings, nil, g.logBreaker)
+			}
 			g.breakers[u.Name] = up.Breaker
-			opts.Metrics.BreakerState.WithLabelValues(u.Name).Set(0)
+			opts.Metrics.BreakerState.WithLabelValues(u.Name).Set(float64(up.Breaker.State()))
 		}
 		upstreams[u.Name] = up
 		if u.HealthCheck != nil {
-			g.checkers = append(g.checkers, health.NewChecker(pool, *u.HealthCheck, nil, logger, nil))
+			g.checkers = append(g.checkers, health.NewChecker(pool, *u.HealthCheck, nil, logger, func(upstream string, t *balancer.Target, healthy bool) {
+				opts.Metrics.ObserveHealthChange(upstream, t.URL.Host, healthy)
+			}))
 		}
 	}
 	g.router = router.New(cfg.Routes)
 
-	authn := g.buildAuth()
-	guard, policies, err := g.buildRateLimit(opts.Redis, opts.Metrics.ObserveRateLimit)
+	authn := g.buildAuth(opts.prev)
+	guard, policies, err := g.buildRateLimit(opts)
 	if err != nil {
 		return nil, err
 	}
@@ -104,32 +119,57 @@ func New(cfg *config.Config, logger *slog.Logger, opts Options) (*Gateway, error
 		Transport: opts.Transport,
 		Tracer:    opts.Tracer,
 		OnAttempt: opts.Metrics.ObserveAttempt,
+		OnReject: func(upstream, reason string) {
+			opts.Metrics.UpstreamRejected.WithLabelValues(upstream, reason).Inc()
+		},
 		RouteMiddleware: func(r *router.Route) []middleware.Middleware {
-			mws := []middleware.Middleware{authn.Middleware(r.Auth)}
+			var mws []middleware.Middleware
+			if r.PreAuthRateLimit != "" {
+				mws = append(mws, guard.Middleware(r.Name, policies[r.PreAuthRateLimit]))
+			}
+			mws = append(mws, authn.Middleware(r.Route))
 			if r.RateLimit != "" {
 				mws = append(mws, guard.Middleware(r.Name, policies[r.RateLimit]))
 			}
 			return mws
 		},
 	})
+	fromProxy := func(r *http.Request) bool { return resolver.IsTrusted(clientip.RemoteAddr(r)) }
 	routeOf := func(r *http.Request) string { return middleware.InfoFrom(r.Context()).Route }
 	g.handler = middleware.Chain(p,
 		middleware.RequestInfo(resolver.ClientIP),
-		func(next http.Handler) http.Handler { return opts.Tracer.Middleware(routeOf, next) },
+		func(next http.Handler) http.Handler { return opts.Tracer.Middleware(fromProxy, routeOf, next) },
 		func(next http.Handler) http.Handler { return opts.Metrics.Middleware(routeOf, next) },
 		middleware.AccessLog(logger),
 		middleware.Recover(logger),
 	)
+	opts.prev = nil // the closures above keep opts alive; do not chain old gateways to it
 	return g, nil
 }
 
-func (g *Gateway) buildAuth() *auth.Authenticator {
+func newBudget(c config.RetryBudget) *retry.Budget {
+	ratio, floor := 0.0, 0
+	if c.Ratio != nil {
+		ratio = *c.Ratio
+	}
+	if c.MinPerSecond != nil {
+		floor = *c.MinPerSecond
+	}
+	return retry.NewBudget(ratio, floor, nil)
+}
+
+func (g *Gateway) buildAuth(prev *Gateway) *auth.Authenticator {
 	var jv *auth.JWTVerifier
 	if j := g.cfg.Auth.JWT; j != nil {
-		if j.JWKSURL != "" {
+		switch {
+		case prev != nil && prev.keySet != nil && sameKeySource(prev.cfg.Auth.JWT, j):
+			g.keySet = prev.keySet // still holds working keys if the source is down right now
+		case j.JWKSURL != "":
 			g.keySet = auth.NewRemoteKeySet(j.JWKSURL, nil, g.logger)
-		} else {
+			g.keySet.OnLoad = g.metrics.ObserveJWKS
+		default:
 			g.keySet = auth.NewFileKeySet(j.JWKSFile, g.logger)
+			g.keySet.OnLoad = g.metrics.ObserveJWKS
 		}
 		jv = auth.NewJWTVerifier(*j, g.keySet)
 	}
@@ -137,20 +177,28 @@ func (g *Gateway) buildAuth() *auth.Authenticator {
 	if len(g.cfg.Auth.APIKeys) > 0 {
 		keys = auth.NewAPIKeys(g.cfg.Auth.APIKeys)
 	}
-	return auth.NewAuthenticator(jv, keys)
+	return auth.NewAuthenticator(jv, keys, g.logger, g.metrics.ObserveAuthFailure)
 }
 
-func (g *Gateway) buildRateLimit(override *redis.Client, obs ratelimit.Observer) (*ratelimit.Guard, map[string]ratelimit.Policy, error) {
+func sameKeySource(a, b *config.JWT) bool {
+	return a.JWKSURL == b.JWKSURL && a.JWKSFile == b.JWKSFile
+}
+
+func (g *Gateway) buildRateLimit(o Options) (*ratelimit.Guard, map[string]ratelimit.Policy, error) {
 	policies := make(map[string]ratelimit.Policy, len(g.cfg.RateLimit.Policies))
 	for _, pc := range g.cfg.RateLimit.Policies {
 		policies[pc.Name] = ratelimit.NewPolicy(pc)
 	}
-	g.local = ratelimit.NewLocalLimiter(nil)
+	if o.prev != nil {
+		g.local = o.prev.local
+	} else {
+		g.local = ratelimit.NewLocalLimiter(nil)
+	}
 	var shared ratelimit.Limiter
 	rc := g.cfg.RateLimit.Redis
 	switch {
-	case override != nil:
-		g.redis = override
+	case o.Redis != nil:
+		g.redis = o.Redis
 	case rc != nil:
 		opts := &redis.Options{
 			Addr:         rc.Addr,
@@ -159,7 +207,7 @@ func (g *Gateway) buildRateLimit(override *redis.Client, obs ratelimit.Observer)
 			DialTimeout:  time.Second,
 			ReadTimeout:  rc.Timeout.Std(),
 			WriteTimeout: rc.Timeout.Std(),
-			PoolSize:     64,
+			PoolSize:     rc.PoolSize,
 			MaxRetries:   -1, // the guard falls back instead of retrying on the hot path
 		}
 		if rc.PasswordEnv != "" {
@@ -183,7 +231,9 @@ func (g *Gateway) buildRateLimit(override *redis.Client, obs ratelimit.Observer)
 		}
 		shared = ratelimit.NewRedisLimiter(g.redis, timeout)
 	}
-	return ratelimit.NewGuard(shared, g.local, g.logger, obs), policies, nil
+	guard := ratelimit.NewGuard(shared, g.local, g.logger, o.Metrics.ObserveRateLimit)
+	guard.OnRedis = o.Metrics.SetRedisUp
+	return guard, policies, nil
 }
 
 func (g *Gateway) logBreaker(name string, from, to breaker.State) {
@@ -225,16 +275,20 @@ func (g *Gateway) Pools() map[string]*balancer.Pool { return g.pools }
 func (g *Gateway) Router() *router.Router { return g.router }
 
 // Start does the work that needs the network before serving: the first JWKS fetch.
-// A failure is logged, not fatal: JWT routes answer 401 until a refresh succeeds.
-func (g *Gateway) Start(ctx context.Context) {
+// It fails only when that leaves no signing keys at all, so every JWT would be refused.
+func (g *Gateway) Start(ctx context.Context) error {
 	if g.keySet == nil {
-		return
+		return nil
 	}
 	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
 	defer cancel()
 	if err := g.keySet.Refresh(ctx); err != nil {
-		g.logger.Warn("initial jwks load failed", slog.Any("error", err))
+		if g.keySet.Len() == 0 {
+			return fmt.Errorf("no signing keys: %w", err)
+		}
+		g.logger.Warn("jwks load failed, keeping the keys already loaded", slog.Any("error", err))
 	}
+	return nil
 }
 
 // RunBackground runs health checks, JWKS refreshes and limiter cleanup until ctx is cancelled.

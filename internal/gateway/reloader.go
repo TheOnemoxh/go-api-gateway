@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/TheOnemoxh/go-api-gateway/internal/config"
+	"github.com/TheOnemoxh/go-api-gateway/internal/proxy"
 	"github.com/TheOnemoxh/go-api-gateway/internal/telemetry"
 )
 
@@ -37,6 +38,9 @@ type Reloader struct {
 func NewReloader(cfg *config.Config, load func() (*config.Config, error), logger *slog.Logger, opts Options) (*Reloader, error) {
 	if opts.Metrics == nil {
 		opts.Metrics = telemetry.NewMetrics()
+	}
+	if opts.Transport == nil {
+		opts.Transport = proxy.NewTransport() // shared, so a reload keeps warm connections
 	}
 	gw, err := New(cfg, logger, opts)
 	if err != nil {
@@ -65,11 +69,17 @@ func (r *Reloader) Start(ctx context.Context) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	r.runCtx = context.WithoutCancel(ctx)
-	r.startLocked(ctx, r.Current())
+	gw := r.Current()
+	if err := gw.Start(ctx); err != nil {
+		// Not fatal: other routes work, and the background refresh keeps trying.
+		r.metrics.JWKSKeys.WithLabelValues().Set(0)
+		r.logger.Warn("JWT routes will answer 401 until keys load", slog.Any("error", err))
+	}
+	r.runLocked(gw)
 }
 
-func (r *Reloader) startLocked(ctx context.Context, gw *Gateway) {
-	gw.Start(ctx)
+// runLocked starts gw's background work.
+func (r *Reloader) runLocked(gw *Gateway) {
 	bgCtx, stop := context.WithCancel(r.runCtx)
 	done := make(chan struct{})
 	go func() { gw.RunBackground(bgCtx); close(done) }()
@@ -103,14 +113,29 @@ func (r *Reloader) reloadLocked(ctx context.Context) error {
 	if !sameListeners(old.Config().Server, cfg.Server) {
 		return fmt.Errorf("server listen addresses and timeouts cannot change on reload; restart instead")
 	}
-	gw, err := New(cfg, r.logger, r.opts)
+	opts := r.opts
+	opts.prev = old
+	gw, err := New(cfg, r.logger, opts)
 	if err != nil {
+		return err
+	}
+	// Keys are loaded before traffic moves. A new key source that does not answer must
+	// not replace one that works.
+	if err := gw.Start(ctx); err != nil {
+		if gw.redis != nil && gw.redis != r.opts.Redis {
+			_ = gw.Close()
+		}
 		return err
 	}
 
 	oldStop, oldDone := r.bgStop, r.bgDone
-	r.startLocked(ctx, gw) // keys are loaded before traffic moves
+	r.runLocked(gw)
 	r.current.Store(gw)
+	for name := range old.breakers {
+		if gw.breakers[name] == nil {
+			r.metrics.ForgetUpstream(name)
+		}
+	}
 	r.logger.Info("config reloaded",
 		slog.Int("routes", len(cfg.Routes)), slog.Int("upstreams", len(cfg.Upstreams)))
 

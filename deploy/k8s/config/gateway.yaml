@@ -11,6 +11,7 @@ server:
 auth:
   jwt:
     jwks_url: http://idp:8080/.well-known/jwks.json
+    insecure_jwks: true # plain http, acceptable only inside the demo network
     issuer: https://auth.demo.local
     audience: go-api-gateway
     algorithms: [ES256]

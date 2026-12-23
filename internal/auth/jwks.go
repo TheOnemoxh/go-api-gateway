@@ -25,6 +25,12 @@ import (
 // ErrUnknownKey means no key in the set matches the token's key ID.
 var ErrUnknownKey = errors.New("unknown signing key")
 
+const (
+	fetchTimeout = 5 * time.Second
+	emptyRetry   = 5 * time.Second
+	maxKeys      = 32
+)
+
 type jwk struct {
 	Kty string `json:"kty"`
 	Kid string `json:"kid"`
@@ -44,21 +50,24 @@ type verificationKey struct {
 
 // KeySet caches the public keys of a JWKS and refreshes them from their source.
 type KeySet struct {
+	// OnLoad, when set before use, is told the key count after every successful load.
+	OnLoad func(keys int)
+
 	source     func(ctx context.Context) ([]byte, error)
 	logger     *slog.Logger
 	minRefresh time.Duration
 	now        func() time.Time
 
 	mu          sync.RWMutex
-	keys        map[string]verificationKey
+	keys        map[string][]verificationKey // by kid; "" holds keys without one
 	lastAttempt time.Time
-	refreshMu   sync.Mutex // serialises fetches so a burst of unknown kids makes one request
+	refreshMu   sync.Mutex // serialises fetches
 }
 
 // NewRemoteKeySet loads keys from an http(s) URL.
 func NewRemoteKeySet(url string, client *http.Client, logger *slog.Logger) *KeySet {
 	if client == nil {
-		client = &http.Client{Timeout: 5 * time.Second}
+		client = &http.Client{Timeout: fetchTimeout}
 	}
 	fetch := func(ctx context.Context) ([]byte, error) {
 		req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
@@ -85,13 +94,35 @@ func NewFileKeySet(path string, logger *slog.Logger) *KeySet {
 }
 
 func newKeySet(src func(context.Context) ([]byte, error), logger *slog.Logger) *KeySet {
-	return &KeySet{source: src, logger: logger, minRefresh: time.Minute, now: time.Now, keys: map[string]verificationKey{}}
+	return &KeySet{source: src, logger: logger, minRefresh: time.Minute, now: time.Now, keys: map[string][]verificationKey{}}
 }
 
 // Refresh fetches and replaces the key set. On failure the previous keys are kept.
 func (ks *KeySet) Refresh(ctx context.Context) error {
 	ks.refreshMu.Lock()
 	defer ks.refreshMu.Unlock()
+	return ks.refreshLocked(ctx)
+}
+
+// refreshIfStale refreshes unless someone tried less than minRefresh ago. The check
+// is made with refreshMu held, so a burst of callers makes one request: the rest wait
+// for it and find the attempt fresh. The fetch is shared, so it does not end when the
+// request that happened to start it is cancelled.
+func (ks *KeySet) refreshIfStale(ctx context.Context) error {
+	ks.refreshMu.Lock()
+	defer ks.refreshMu.Unlock()
+	ks.mu.RLock()
+	fresh := ks.now().Sub(ks.lastAttempt) < ks.minRefresh
+	ks.mu.RUnlock()
+	if fresh {
+		return nil
+	}
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), fetchTimeout)
+	defer cancel()
+	return ks.refreshLocked(ctx)
+}
+
+func (ks *KeySet) refreshLocked(ctx context.Context) error {
 	ks.mu.Lock()
 	ks.lastAttempt = ks.now()
 	ks.mu.Unlock()
@@ -104,16 +135,34 @@ func (ks *KeySet) Refresh(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
+	total := 0
+	for kid, list := range keys {
+		total += len(list)
+		if kid != "" && len(list) > 1 {
+			ks.logger.Warn("jwks has several keys with the same kid", slog.String("kid", kid), slog.Int("keys", len(list)))
+		}
+	}
 	ks.mu.Lock()
 	ks.keys = keys
 	ks.mu.Unlock()
-	ks.logger.Info("jwks loaded", slog.Int("keys", len(keys)))
+	ks.logger.Info("jwks loaded", slog.Int("keys", total))
+	if ks.OnLoad != nil {
+		ks.OnLoad(total)
+	}
 	return nil
 }
 
-// Run refreshes the key set every interval until ctx is cancelled.
+// Run refreshes the key set every interval until ctx is cancelled. While no keys have
+// been loaded it retries every few seconds, so a gateway that started before its
+// identity provider recovers on its own.
 func (ks *KeySet) Run(ctx context.Context, interval time.Duration) {
-	t := time.NewTicker(interval)
+	wait := func() time.Duration {
+		if ks.Len() == 0 {
+			return min(interval, emptyRetry)
+		}
+		return interval
+	}
+	t := time.NewTimer(wait())
 	defer t.Stop()
 	for {
 		select {
@@ -123,52 +172,63 @@ func (ks *KeySet) Run(ctx context.Context, interval time.Duration) {
 			if err := ks.Refresh(ctx); err != nil && ctx.Err() == nil {
 				ks.logger.Warn("jwks refresh failed, keeping previous keys", slog.Any("error", err))
 			}
+			t.Reset(wait())
 		}
 	}
 }
 
-// Lookup returns the key for kid. On a miss it refreshes once, but never more often
-// than once per minute, so forged kids cannot be used to hammer the JWKS endpoint.
-func (ks *KeySet) Lookup(ctx context.Context, kid string) (verificationKey, error) {
-	if k, ok := ks.get(kid); ok {
+// Lookup returns the keys that may have signed a token with this kid: usually one, or
+// several when the set repeats a kid. Without a kid every key is a candidate. On a miss
+// it refreshes once, but never more often than once per minute, so forged kids cannot
+// be used to hammer the JWKS endpoint.
+func (ks *KeySet) Lookup(ctx context.Context, kid string) ([]verificationKey, error) {
+	if k := ks.get(kid); len(k) > 0 {
 		return k, nil
 	}
-	ks.mu.RLock()
-	recent := ks.now().Sub(ks.lastAttempt) < ks.minRefresh
-	ks.mu.RUnlock()
-	if !recent {
-		if err := ks.Refresh(ctx); err != nil {
-			ks.logger.Warn("jwks refresh on unknown kid failed", slog.Any("error", err))
-		}
-		if k, ok := ks.get(kid); ok {
-			return k, nil
-		}
+	if err := ks.refreshIfStale(ctx); err != nil {
+		ks.logger.Warn("jwks refresh on unknown kid failed", slog.Any("error", err))
 	}
-	return verificationKey{}, ErrUnknownKey
+	if k := ks.get(kid); len(k) > 0 {
+		return k, nil
+	}
+	return nil, ErrUnknownKey
 }
 
 // Len returns the number of cached keys.
 func (ks *KeySet) Len() int {
 	ks.mu.RLock()
 	defer ks.mu.RUnlock()
-	return len(ks.keys)
+	n := 0
+	for _, list := range ks.keys {
+		n += len(list)
+	}
+	return n
 }
 
-func (ks *KeySet) get(kid string) (verificationKey, bool) {
+func (ks *KeySet) get(kid string) []verificationKey {
 	ks.mu.RLock()
 	defer ks.mu.RUnlock()
-	k, ok := ks.keys[kid]
-	return k, ok
+	if kid != "" {
+		return ks.keys[kid]
+	}
+	var all []verificationKey
+	for _, list := range ks.keys {
+		all = append(all, list...)
+	}
+	return all
 }
 
-func parseJWKS(data []byte) (map[string]verificationKey, error) {
+func parseJWKS(data []byte) (map[string][]verificationKey, error) {
 	var doc struct {
 		Keys []jwk `json:"keys"`
 	}
 	if err := json.Unmarshal(data, &doc); err != nil {
 		return nil, fmt.Errorf("parse jwks: %w", err)
 	}
-	keys := make(map[string]verificationKey, len(doc.Keys))
+	keys := make(map[string][]verificationKey, len(doc.Keys))
+	if len(doc.Keys) > maxKeys {
+		return nil, fmt.Errorf("jwks has more than %d keys", maxKeys)
+	}
 	for _, k := range doc.Keys {
 		if k.Use != "" && k.Use != "sig" {
 			continue
@@ -177,7 +237,7 @@ func parseJWKS(data []byte) (map[string]verificationKey, error) {
 		if err != nil {
 			return nil, fmt.Errorf("jwks key %q: %w", k.Kid, err)
 		}
-		keys[k.Kid] = verificationKey{pub: pub, alg: k.Alg}
+		keys[k.Kid] = append(keys[k.Kid], verificationKey{pub: pub, alg: k.Alg})
 	}
 	if len(keys) == 0 {
 		return nil, errors.New("jwks has no signing keys")
@@ -199,10 +259,17 @@ func (k jwk) publicKey() (crypto.PublicKey, error) {
 		if len(n) < 256 {
 			return nil, errors.New("RSA modulus shorter than 2048 bits")
 		}
+		if len(n) > 1024 {
+			return nil, errors.New("RSA modulus longer than 8192 bits")
+		}
 		if len(e) > 4 {
 			return nil, errors.New("RSA exponent too large")
 		}
-		return &rsa.PublicKey{N: new(big.Int).SetBytes(n), E: int(new(big.Int).SetBytes(e).Int64())}, nil
+		exp := new(big.Int).SetBytes(e).Int64()
+		if exp < 3 || exp%2 == 0 {
+			return nil, errors.New("RSA exponent must be odd and at least 3")
+		}
+		return &rsa.PublicKey{N: new(big.Int).SetBytes(n), E: int(exp)}, nil
 	case "EC":
 		var curve elliptic.Curve
 		switch k.Crv {

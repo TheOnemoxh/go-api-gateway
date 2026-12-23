@@ -25,6 +25,7 @@ auth:
   jwt:
     # Public keys of the identity provider. The demo serves a generated set.
     jwks_url: http://idp:8080/.well-known/jwks.json
+    insecure_jwks: true # plain http, acceptable only inside the demo network
     issuer: https://auth.demo.local
     audience: go-api-gateway
     algorithms: [RS256, ES256]
@@ -57,6 +58,14 @@ rate_limit:
       period: 1m
       key: ip
       on_redis_error: fail_closed # never hand out unlimited tokens
+    - name: login
+      # Runs before auth, per IP, so guessing credentials is limited too. Sized for the
+      # load test, which comes from one address; a few hundred suits production.
+      requests: 30000
+      period: 1m
+      burst: 1000
+      key: ip
+      on_redis_error: local
 
 upstreams:
   - name: orders
@@ -84,6 +93,7 @@ upstreams:
       slow_call_duration: 2s
       open_timeout: 15s
       half_open_probes: 3
+    max_in_flight: 512      # beyond this, 503 at once instead of queueing
     retry_budget:
       ratio: 0.2          # retries may add at most 20% load
       min_per_second: 3
@@ -122,6 +132,8 @@ routes:
     methods: [GET, POST]
     rewrite_prefix: /orders
     auth: jwt
+    pre_auth_rate_limit: login
+    strip_authorization: true # the service gets X-Auth-Subject, not the token
     rate_limit: standard
     upstream: orders
     timeout: 5s

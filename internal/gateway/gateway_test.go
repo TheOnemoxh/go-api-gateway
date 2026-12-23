@@ -501,7 +501,7 @@ routes: [{name: r, path_prefix: /, rate_limit: shared-%d, upstream: svc}]`, addr
 func TestStartLoadsJWKSFile(t *testing.T) {
 	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
 	cfg, err := config.Parse(strings.NewReader(`
-auth: {jwt: {jwks_file: /nonexistent/jwks.json}}
+auth: {jwt: {jwks_file: /nonexistent/jwks.json, issuer: i, audience: a}}
 upstreams: [{name: a, targets: [{url: "http://a"}]}]
 routes: [{name: r, path_prefix: /, auth: jwt, upstream: a}]`))
 	if err != nil {
@@ -511,7 +511,9 @@ routes: [{name: r, path_prefix: /, auth: jwt, upstream: a}]`))
 	if err != nil {
 		t.Fatal(err)
 	}
-	g.Start(context.Background()) // a missing file is logged, not fatal
+	if err := g.Start(context.Background()); err == nil {
+		t.Fatal("Start without any signing key reported no problem")
+	}
 	rec := httptest.NewRecorder()
 	g.Handler().ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/", nil))
 	if rec.Code != http.StatusUnauthorized {

@@ -2,6 +2,9 @@ package router
 
 import (
 	"fmt"
+	"net/url"
+	pathpkg "path"
+	"strings"
 	"testing"
 
 	"github.com/TheOnemoxh/go-api-gateway/internal/config"
@@ -34,6 +37,8 @@ func TestMatch(t *testing.T) {
 		{"gw.local", "/api/orders/42", "POST", "orders", false},
 		{"gw.local", "/api/orders/42", "HEAD", "orders", false},
 		{"gw.local", "/api/orders/42", "DELETE", "orders-admin", false},
+		// Not a fall through to "api" or "catch-all", which may be less protected.
+		{"gw.local", "/api/orders/42", "PUT", "orders", true},
 		{"gw.local", "/api/ordersx", "GET", "api", false},
 		{"gw.local:8080", "/api/orders/1", "GET", "orders", false},
 		{"ACME.tenants.example.com", "/api/x", "GET", "exact-host", false},
@@ -62,11 +67,48 @@ func TestMatchMethodNotAllowedAndNoRoute(t *testing.T) {
 	if res.Route == nil || !res.MethodNotAllowed {
 		t.Fatalf("want 405 on orders, got %+v", res)
 	}
-	if got := res.Route.Allow(); got != "GET, HEAD" {
+	if got := res.Allow; got != "GET, HEAD" {
 		t.Errorf("Allow = %q, want \"GET, HEAD\"", got)
 	}
 	if res := rt.Match("x", "/users", "GET"); res.Route != nil || res.MethodNotAllowed {
 		t.Fatalf("want no match, got %+v", res)
+	}
+}
+
+func TestAllowCoversSiblingRoutes(t *testing.T) {
+	if got := testRouter().Match("gw.local", "/api/orders/1", "PATCH").Allow; got != "DELETE, GET, HEAD, POST" {
+		t.Errorf("Allow = %q, want the methods of both orders routes", got)
+	}
+}
+
+func TestCanonical(t *testing.T) {
+	for raw, want := range map[string]bool{
+		"/":                          true,
+		"/api/orders/1":              true,
+		"/api/orders/":               true,
+		"/files/a.b/..c/...":         true,
+		"/files/a%2Fb":               true, // forwarded still encoded
+		"/api/catalog/../orders/1":   false,
+		"/api/%2e%2e/orders":         false,
+		"/api/catalog/..%2Forders":   false,
+		"/api/./orders":              false,
+		"/api//orders":               false,
+		"/api/orders/..":             false,
+		"/api/catalog/..%5corders":   false,
+		"//evil.example/api":         false,
+		"/api/catalog%2f%2e%2e/x":    false,
+		"/api/catalog/%2E%2E%2Fuser": false,
+	} {
+		u, err := url.ParseRequestURI(raw)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := Canonical(u); got != want {
+			t.Errorf("Canonical(%q) = %v, want %v", raw, got, want)
+		}
+	}
+	if Canonical(&url.URL{Path: "*"}) || Canonical(&url.URL{}) {
+		t.Error("a path without a leading slash is canonical")
 	}
 }
 
@@ -117,7 +159,14 @@ func FuzzMatch(f *testing.F) {
 			t.Fatal("matched a route that rejects the method")
 		}
 		if res.Route != nil && !res.MethodNotAllowed {
-			_ = res.Route.Rewrite(path)
+			if u := (&url.URL{Path: path}); Canonical(u) {
+				if clean := pathpkg.Clean(path); rt.Match(host, clean, method).Route != res.Route {
+					t.Fatalf("%q and its clean form %q take different routes", path, clean)
+				}
+				if out := res.Route.Rewrite(path); !strings.HasPrefix(out, "/") {
+					t.Fatalf("Rewrite(%q) = %q", path, out)
+				}
+			}
 		}
 	})
 }

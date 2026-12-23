@@ -3,6 +3,7 @@ package health
 
 import (
 	"context"
+	"fmt"
 	"io"
 	"log/slog"
 	"net/http"
@@ -51,20 +52,20 @@ func (c *Checker) watch(ctx context.Context, t *balancer.Target) {
 	defer ticker.Stop()
 	var okStreak, failStreak int
 	for {
-		ok := c.Probe(ctx, t)
+		err := c.Probe(ctx, t)
 		if ctx.Err() != nil {
 			return
 		}
-		if ok {
+		if err == nil {
 			okStreak, failStreak = okStreak+1, 0
 		} else {
 			okStreak, failStreak = 0, failStreak+1
 		}
 		switch {
 		case !t.ActiveHealthy() && okStreak >= c.cfg.HealthyThreshold:
-			c.flip(t, true)
+			c.flip(t, true, nil)
 		case t.ActiveHealthy() && failStreak >= c.cfg.UnhealthyThreshold:
-			c.flip(t, false)
+			c.flip(t, false, err)
 		}
 		select {
 		case <-ctx.Done():
@@ -74,19 +75,26 @@ func (c *Checker) watch(ctx context.Context, t *balancer.Target) {
 	}
 }
 
-func (c *Checker) flip(t *balancer.Target, healthy bool) {
+func (c *Checker) flip(t *balancer.Target, healthy bool, cause error) {
 	t.SetActiveHealthy(healthy)
-	c.logger.Info("target health changed",
+	level := slog.LevelInfo
+	attrs := []slog.Attr{
 		slog.String("upstream", c.pool.Name),
 		slog.String("target", t.URL.String()),
-		slog.Bool("healthy", healthy))
+		slog.Bool("healthy", healthy),
+	}
+	if cause != nil {
+		level = slog.LevelWarn
+		attrs = append(attrs, slog.Any("error", cause))
+	}
+	c.logger.LogAttrs(context.Background(), level, "target health changed", attrs...)
 	if c.observer != nil {
 		c.observer(c.pool.Name, t, healthy)
 	}
 }
 
-// Probe sends one health request and reports whether the target answered 2xx in time.
-func (c *Checker) Probe(ctx context.Context, t *balancer.Target) bool {
+// Probe sends one health request. It returns nil when the target answered 2xx in time.
+func (c *Checker) Probe(ctx context.Context, t *balancer.Target) error {
 	ctx, cancel := context.WithTimeout(ctx, c.cfg.Timeout.Std())
 	defer cancel()
 	u := *t.URL
@@ -94,14 +102,17 @@ func (c *Checker) Probe(ctx context.Context, t *balancer.Target) bool {
 	u.RawQuery = ""
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, u.String(), nil)
 	if err != nil {
-		return false
+		return err
 	}
 	req.Header.Set("User-Agent", "go-api-gateway-healthcheck")
 	resp, err := c.client.Do(req)
 	if err != nil {
-		return false
+		return err
 	}
 	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4<<10))
 	_ = resp.Body.Close()
-	return resp.StatusCode >= 200 && resp.StatusCode < 300
+	if resp.StatusCode < 200 || resp.StatusCode > 299 {
+		return fmt.Errorf("health check answered %s", resp.Status)
+	}
+	return nil
 }
