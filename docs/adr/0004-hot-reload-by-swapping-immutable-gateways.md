@@ -1,7 +1,7 @@
 # ADR 0004: Hot reload by swapping immutable gateways
 
 - Status: accepted
-- Date: 2026-12-18
+- Date: 2026-12-18, revised 2026-12-23 (state carried over)
 
 ## Context
 
@@ -30,10 +30,18 @@ partial updates possible.
 - Metrics and the tracer are created once per process and shared across gateways, so
   counters do not reset on reload.
 
+- **What was learned at run time carries over** where the config still describes the same
+  thing: signing keys when the key source is unchanged, breakers when their settings are
+  unchanged, health and ejections per target URL, local rate limit buckets, and the pool
+  of idle upstream connections. A new key source that yields no keys fails the reload.
+
 ## Consequences
 
 - Reload is lock-free on the request path and all-or-nothing.
-- Circuit breakers, passive ejections and local rate limit buckets start fresh on every
-  reload. Distributed rate limits live in Redis and are not affected. Reloads are
-  expected to be rare (deploys of config), so this is acceptable.
+- A reload does not send traffic back to a service known to be down, refill anyone's rate
+  limit, or lose the ability to verify tokens because the identity provider is having a
+  bad minute. The first version started from zero, which made reloading during an
+  incident, when it is most likely to happen, the worst time to do it.
+- Changing a breaker's settings resets that breaker. Retry budgets always start fresh;
+  their window is only ten seconds.
 - During the grace period two gateways exist and briefly hold two sets of connections.
