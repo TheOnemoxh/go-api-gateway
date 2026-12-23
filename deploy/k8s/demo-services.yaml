@@ -1,4 +1,4 @@
-# Fake services and the demo identity provider, all from the gateway image.
+# Fake services and the demo identity provider, all from the demo image (docker build --target demo).
 apiVersion: apps/v1
 kind: Deployment
 metadata:
@@ -18,7 +18,7 @@ spec:
         seccompProfile: { type: RuntimeDefault }
       containers:
         - name: orders
-          image: go-api-gateway
+          image: go-api-gateway-demo
           command: ["/mockupstream"]
           args: ["-name", "orders"]
           ports: [{ name: http, containerPort: 8081 }]
@@ -59,7 +59,7 @@ spec:
         seccompProfile: { type: RuntimeDefault }
       containers:
         - name: users
-          image: go-api-gateway
+          image: go-api-gateway-demo
           command: ["/mockupstream"]
           args: ["-name", "users"]
           ports: [{ name: http, containerPort: 8081 }]
@@ -100,7 +100,7 @@ spec:
         seccompProfile: { type: RuntimeDefault }
       containers:
         - name: catalog
-          image: go-api-gateway
+          image: go-api-gateway-demo
           command: ["/mockupstream"]
           args: ["-name", "catalog"]
           ports: [{ name: http, containerPort: 8081 }]
@@ -141,7 +141,7 @@ spec:
         seccompProfile: { type: RuntimeDefault }
       containers:
         - name: idp
-          image: go-api-gateway
+          image: go-api-gateway-demo
           command: ["/demoidp"]
           args: ["-addr", ":8080"]
           ports: [{ name: http, containerPort: 8080 }]
